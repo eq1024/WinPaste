@@ -33,6 +33,65 @@ static PANEL_HEALTH_MISSES: AtomicU32 = AtomicU32::new(0);
 static PANEL_HEALTH_LAST_RELOAD_MS: AtomicU64 = AtomicU64::new(0);
 static PANEL_RECOVERY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+// —— 显示环境变化(睡眠唤醒 / DPI 变化)后重建主窗口 ——
+//
+// 睡眠时显示器会断开再重连,系统会把隐藏中的主窗口挪到别的 DPI 下;唤醒后
+// WebView2 的缩放可能停留在旧值,面板内容按错误倍率渲染(按钮、文字被放大并被裁切)。
+// 隐藏状态的窗口收不到可靠的"再变回来"通知,原地矫正不可靠,所以直接在后台
+// 销毁隐藏的主窗口,下次呼出时由 ensure_main_window 按当前 DPI 重建
+// (与轻量模式同一条路径)。窗口正在显示时不动它,等下一次隐藏再销毁。
+static DISPLAY_STALE: AtomicBool = AtomicBool::new(false);
+static DISPLAY_REBUILD_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+/// 标记显示环境已变化,并在显示器稳定后(几秒)于后台销毁隐藏中的主窗口。
+/// 可以从任意线程调用(包括主线程的窗口事件回调),本身不阻塞。
+pub fn mark_display_stale(app: &AppHandle, reason: &str) {
+    crate::info!(">>> [DISPLAY] display environment changed ({}); main window will be rebuilt", reason);
+    DISPLAY_STALE.store(true, Ordering::SeqCst);
+    if DISPLAY_REBUILD_SCHEDULED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // 唤醒后显示器会陆续重新枚举、DPI 可能连变几次,等它稳定下来再处理
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        DISPLAY_REBUILD_SCHEDULED.store(false, Ordering::SeqCst);
+        let Some(window) = app.get_webview_window("main") else {
+            // 窗口已不存在(轻量模式等),下次呼出本来就会重建
+            DISPLAY_STALE.store(false, Ordering::SeqCst);
+            return;
+        };
+        if window.is_visible().unwrap_or(false) {
+            crate::info!(">>> [DISPLAY] main window is visible; rebuild deferred until it is hidden");
+            return;
+        }
+        if DISPLAY_STALE.swap(false, Ordering::SeqCst) {
+            crate::info!(">>> [DISPLAY] destroying hidden main window so it is rebuilt with the current DPI");
+            destroy_main_window(&app);
+        }
+    });
+}
+
+/// 后台检测系统睡眠/休眠:循环每 5 秒醒一次,墙钟时间跳过远大于 5 秒说明系统挂起过。
+pub fn start_display_change_watcher(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("winpaste-resume-watcher".to_string())
+        .spawn(move || {
+            const TICK: std::time::Duration = std::time::Duration::from_secs(5);
+            let mut last = std::time::SystemTime::now();
+            loop {
+                std::thread::sleep(TICK);
+                let now = std::time::SystemTime::now();
+                let elapsed = now.duration_since(last).unwrap_or_default();
+                last = now;
+                if elapsed > std::time::Duration::from_secs(30) {
+                    mark_display_stale(&app, &format!("resumed after ~{}s suspend", elapsed.as_secs()));
+                }
+            }
+        })
+        .ok();
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -438,6 +497,12 @@ pub fn hide_main_window_or_destroy(app: &AppHandle, restore_focus: bool) {
             let _ = restore_last_focus(app.clone());
         }
         let _ = app.emit("window-hidden", ());
+    }
+
+    // 显示期间发生过睡眠唤醒/DPI 变化:隐藏后立即销毁,下次呼出按当前 DPI 重建
+    if DISPLAY_STALE.swap(false, Ordering::SeqCst) {
+        crate::info!(">>> [DISPLAY] applying deferred rebuild after hide");
+        destroy_main_window(app);
     }
 }
 

@@ -156,10 +156,62 @@ impl WindowExt {
         }
     }
 
-    /// 强力恢复窗口焦点（处理跨线程输入附加）
+    /// 强力恢复窗口焦点（处理跨线程输入附加），带超时熔断。
+    ///
+    /// AttachThreadInput 之后的 SetForegroundWindow / BringWindowToTop 会同步等待
+    /// 前台线程和目标线程处理消息；其中任一线程无响应（"未响应"的应用）时会永久挂起，
+    /// 并且无法从外部取消。本函数会被主线程（同步 Tauri 命令：hide_window_cmd /
+    /// activate_window_focus / focus_clipboard_window）和输入 worker（Esc、点击外部、
+    /// Win+V 收起面板）调用：主线程挂起后托盘点击失效，worker 卡在窗口 getter 上，
+    /// Win+V 也失效，表现为"用久了卡死，Win+V 唤不出、托盘也点不开"（#60）。
+    /// 粘贴路径在 #53 中已做熔断，这里把剩余调用方一起覆盖。
+    ///
+    /// 实际调用放到专用线程执行，调用方最多等待 FORCE_FOCUS_BUDGET_MS。超时就放弃
+    /// 这次焦点切换，只让这条专用线程挂起；已有一条挂起时不再派生新线程，避免线程堆积。
     pub fn force_focus_window(hwnd: HWND) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const FORCE_FOCUS_BUDGET_MS: u64 = 300;
+        static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
         if hwnd.0.is_null() { return; }
-        
+        if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            crate::error!("[FOCUS] previous force_focus_window is still blocked; skipping");
+            return;
+        }
+
+        // HWND 不是 Send：跨线程传 usize
+        let raw = hwnd.0 as usize;
+        let (tx, rx) = mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("winpaste-force-focus".to_string())
+            .spawn(move || {
+                Self::force_focus_window_sync(HWND(raw as _));
+                IN_FLIGHT.store(false, Ordering::SeqCst);
+                let _ = tx.send(());
+            });
+
+        match spawned {
+            Ok(_) => {
+                if rx.recv_timeout(Duration::from_millis(FORCE_FOCUS_BUDGET_MS)).is_err() {
+                    crate::error!(
+                        "[FOCUS] force_focus_window({:#x}) did not finish within {}ms: a window \
+                         is not responding. Giving up on this focus change",
+                        raw, FORCE_FOCUS_BUDGET_MS
+                    );
+                }
+            }
+            Err(err) => {
+                IN_FLIGHT.store(false, Ordering::SeqCst);
+                crate::error!("[FOCUS] failed to spawn force-focus thread: {}", err);
+            }
+        }
+    }
+
+    /// force_focus_window 的同步实现。可能永久阻塞，只能在专用线程里调用。
+    fn force_focus_window_sync(hwnd: HWND) {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() { return; }
             let should_restore = IsIconic(hwnd).as_bool();

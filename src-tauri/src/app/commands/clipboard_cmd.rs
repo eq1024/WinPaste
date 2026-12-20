@@ -44,10 +44,12 @@ pub fn toggle_clipboard_pin(
         }
     }
     
+    // 先取 data_dir 再拿 DB 锁：不要在持有 DB 锁时获取 AppDataDir 锁，
+    // 和其他路径保持同一锁序，避免 ABBA 死锁。
+    let data_dir = app_data_dir.0.lock().unwrap().clone();
     let conn = state.conn.lock().unwrap();
 
     if let Some(entry) = entry_to_save {
-        let data_dir = app_data_dir.0.lock().unwrap().clone();
         if let Ok(new_id) = state.repo.save_with_conn(&conn, &entry, Some(&data_dir)) {
              real_id = new_id;
              if let Ok(deleted_ids) = state.repo.enforce_limit_with_conn(&conn, Some(&data_dir)) {

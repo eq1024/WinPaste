@@ -148,6 +148,10 @@ pub fn set_autostart_admin(enabled: bool) -> AppResult<()> {
             &task_run,
             "/SC",
             "ONLOGON",
+            // 登录后延迟 30 秒启动：登录早期（explorer/用户会话尚未就绪）立即
+            // 提权启动时，偶发卡在 WebView 初始化之前：有进程，无托盘，无日志（#59）
+            "/DELAY",
+            "0000:30",
             "/RL",
             "HIGHEST",
             "/F",

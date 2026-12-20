@@ -383,7 +383,9 @@ fn start_services(app: &App, s: &StartupSettings, app_handle: AppHandle) {
     crate::infrastructure::windows_api::window_tracker::start_window_tracking(app_handle.clone());
     crate::services::clipboard::start_clipboard_monitor(app_handle.clone());
     start_edge_docking_monitor(app_handle.clone());
-    
+    // 睡眠唤醒后重建隐藏的主窗口,避免 WebView 停留在旧 DPI(面板内容放大/裁切)
+    crate::app::window_manager::start_display_change_watcher(app_handle.clone());
+
     let db_state = app.state::<DbState>();
 
     // Daily app announcement ping
@@ -1046,7 +1048,25 @@ pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
                 return;
             }
+            // 隐藏时的尺寸变化来自系统(睡眠唤醒、显示器重连导致的 DPI 调整),
+            // 不是用户拖动,不要把它当成用户偏好写进设置
+            if !window.is_visible().unwrap_or(true) {
+                return;
+            }
             persist_window_size(window, size.width, size.height);
+        }
+        tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            if window.label() != "main" {
+                return;
+            }
+            // 可见时拖到另一块屏幕属于正常 DPI 切换,WebView2 会自己处理;
+            // 隐藏时被系统改了 DPI(睡眠/显示器重连),标记为需要重建
+            if !window.is_visible().unwrap_or(false) {
+                crate::app::window_manager::mark_display_stale(
+                    &window.app_handle(),
+                    &format!("hidden main window scale changed to {}", scale_factor),
+                );
+            }
         }
         tauri::WindowEvent::CloseRequested { api, .. } => {
             if window.label() != "main" {
