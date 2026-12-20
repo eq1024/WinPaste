@@ -310,8 +310,7 @@ async fn handle_window_focus_for_paste(app_handle: &tauri::AppHandle) -> AppResu
 /// 足够覆盖"目标应用正忙但仍会恢复"的常见情形；超过就判定对方线程不响应。
 const FOCUS_RESTORE_BUDGET_MS: u64 = 500;
 
-/// 强制把目标窗口设为前台：虚拟 Alt 绕过 ForegroundLockTimeout → 输入附加 →
-/// SetForegroundWindow → 恢复/置顶 → 解除附加。
+/// 恢复前台窗口时避免模拟 Alt，否则 Outlook 等应用会把焦点切到功能区。
 ///
 /// ⚠️ **必须在专用线程里调用**（见 `restore_focus_before_paste` 的熔断）：
 /// AttachThreadInput 之后这些调用会对前台/目标线程的输入队列发起同步等待，
@@ -319,16 +318,10 @@ const FOCUS_RESTORE_BUDGET_MS: u64 = 500;
 /// 超时熔断承担——放弃焦点恢复，而不是让整条粘贴流程陪葬。
 #[cfg(target_os = "windows")]
 unsafe fn force_foreground_sync(fg_raw: usize, target_raw: usize) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP};
-
     let fg_hwnd = HWND(fg_raw as _);
     let target_hwnd = HWND(target_raw as _);
 
-    // 1. 发送一次虚拟的 Alt 键按下来绕过 ForegroundLockTimeout 限制
-    keybd_event(windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as u8, 0, windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0), 0);
-    keybd_event(windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-
-    // 2. 将本线程与前台线程进行输入附加，赋予本线程前台特权
+    // 将本线程与前台线程进行输入附加，赋予本线程前台特权
     let current_thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
     let fg_thread_id = GetWindowThreadProcessId(fg_hwnd, None);
     let target_thread_id = GetWindowThreadProcessId(target_hwnd, None);
@@ -938,15 +931,26 @@ pub fn send_paste_keystroke(method: &str, content: Option<&str>, content_type: O
             MapVirtualKeyW, MAPVK_VK_TO_VSC, KEYEVENTF_SCANCODE, VK_RETURN,
         };
 
-        // 1. Ensure all modifiers are released (including SHIFT, WIN, ALT, CTRL)
-        let release_modifiers = [
-            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LWIN, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } } },
-            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_RWIN, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } } },
-            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } } },
-            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_SHIFT, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } } },
-            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_CONTROL, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } } },
-        ];
-        SendInput(&release_modifiers, std::mem::size_of::<INPUT>() as i32);
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+        // 只释放当前按下的修饰键，避免单独的 Alt 抬起事件激活菜单。
+        let release_modifiers: Vec<INPUT> = [VK_LWIN, VK_RWIN, VK_MENU, VK_SHIFT, VK_CONTROL]
+            .into_iter()
+            .filter(|key| GetAsyncKeyState(key.0 as i32) < 0)
+            .map(|key| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: key,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            })
+            .collect();
+        if !release_modifiers.is_empty() {
+            SendInput(&release_modifiers, std::mem::size_of::<INPUT>() as i32);
+        }
         
         std::thread::sleep(std::time::Duration::from_millis(50));
 
