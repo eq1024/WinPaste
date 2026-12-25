@@ -105,11 +105,13 @@ pub async fn paste_next_step(app_handle: tauri::AppHandle) {
                 queue.last_pasted_content = Some(content.clone());
             }
 
+            let data_dir = app_handle.state::<AppDataDir>().0.lock().unwrap().clone();
             if let Err(err) = crate::services::clipboard_ops::prepare_clipboard_payload(
                 &content,
                 &c_type,
                 html_content.as_deref(),
                 c_type == "rich_text" && html_content.as_deref().is_some(),
+                Some(&data_dir),
             )
             .await
             {

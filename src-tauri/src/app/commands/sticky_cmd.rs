@@ -1,20 +1,32 @@
 use std::io::Read;
 use tauri::{AppHandle, Manager, State};
-use crate::database::DbState;
+use crate::app_state::AppDataDir;
+use crate::database::{is_attachment_uri, resolve_attachment_path, DbState};
 use crate::domain::sticky::StickyEntry;
 use crate::infrastructure::repository::sticky_repo::StickyRepository;
 
-/// If content is an image file path, read it and convert to base64 data URL.
-fn ensure_self_contained(content: &str, content_type: &str) -> String {
+/// If content is an image file path or attachment URI, read it and convert to base64 data URL.
+fn ensure_self_contained(content: &str, content_type: &str, data_dir: Option<&std::path::Path>) -> String {
     if content_type != "image" || content.starts_with("data:") {
         return content.to_string();
     }
-    let path_str = if content.starts_with("file://") {
-        content.strip_prefix("file://").unwrap_or(content)
+    let path_buf = if is_attachment_uri(content) {
+        let Some(dir) = data_dir else {
+            return content.to_string();
+        };
+        let Some(p) = resolve_attachment_path(content, dir) else {
+            return content.to_string();
+        };
+        p
     } else {
-        content
+        let path_str = if content.starts_with("file://") {
+            content.strip_prefix("file://").unwrap_or(content)
+        } else {
+            content
+        };
+        std::path::PathBuf::from(path_str)
     };
-    let path = std::path::Path::new(path_str);
+    let path = path_buf.as_path();
     if !path.exists() {
         return content.to_string();
     }
@@ -34,6 +46,7 @@ fn ensure_self_contained(content: &str, content_type: &str) -> String {
 #[tauri::command]
 pub fn create_sticky(
     state: State<'_, DbState>,
+    app_data: State<'_, AppDataDir>,
     content: String,
     content_type: String,
     x: i32,
@@ -41,7 +54,8 @@ pub fn create_sticky(
     width: i32,
     height: i32,
 ) -> Result<StickyEntry, String> {
-    let safe_content = ensure_self_contained(&content, &content_type);
+    let data_dir = app_data.0.lock().unwrap().clone();
+    let safe_content = ensure_self_contained(&content, &content_type, Some(&data_dir));
     let entry = StickyEntry {
         id: 0,
         content: safe_content,

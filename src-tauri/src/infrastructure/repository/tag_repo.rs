@@ -176,42 +176,72 @@ impl TagRepository for SqliteTagRepository {
     }
 
     fn delete_globally(&self, name: &str, data_dir: Option<&std::path::Path>) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        
-        // Remove from saved_tags
-        let _ = conn.execute("DELETE FROM saved_tags WHERE name = ?", params![name]);
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-        // Delete all entries that carry this tag
-        let mut stmt = conn
-            .prepare("SELECT entry_id FROM entry_tags WHERE tag = ?")
-            .map_err(|e| e.to_string())?;
-        let ids: Vec<i64> = stmt
-            .query_map(params![name], |row| row.get(0))
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .collect();
-        
-        for id in ids {
+        // Remove from saved_tags
+        let _ = tx.execute("DELETE FROM saved_tags WHERE name = ?", params![name]);
+
+        let ids: Vec<i64> = {
+            let mut stmt = tx
+                .prepare("SELECT entry_id FROM entry_tags WHERE tag = ?")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![name], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut candidate_uris = HashSet::new();
+        let mut candidate_files = Vec::new();
+        for id in &ids {
             if let Some(dir) = data_dir {
                 let attachments_dir = dir.join("attachments");
-                let mut stmt_content = conn.prepare("SELECT content, is_external FROM clipboard_history WHERE id = ?").map_err(|e| e.to_string())?;
-                
-                if let Ok(entry) = stmt_content.query_row([id], |row| {
-                    let content_raw: String = row.get(0)?;
-                    let is_ext: i32 = row.get(1)?;
-                    Ok((content_raw, is_ext == 1))
-                }) {
-                    if entry.1 { // is_external
-                        let content_path = self.maybe_decrypt_text(&entry.0);
-                        let path = std::path::Path::new(&content_path);
-                        if path.starts_with(&attachments_dir) && path.exists() {
-                            let _ = std::fs::remove_file(path);
+                if let Ok((content_raw, is_ext)) = tx.query_row(
+                    "SELECT content, is_external FROM clipboard_history WHERE id = ?",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? == 1)),
+                ) {
+                    let decrypted = self.maybe_decrypt_text(&content_raw);
+                    if crate::database::is_attachment_uri(&decrypted) {
+                        candidate_uris.insert(decrypted);
+                    } else if is_ext {
+                        let path = std::path::PathBuf::from(decrypted);
+                        if path.starts_with(&attachments_dir) {
+                            candidate_files.push(path);
                         }
                     }
                 }
             }
-            let _ = conn.execute("DELETE FROM entry_tags WHERE entry_id = ?", params![id]);
-            let _ = conn.execute("DELETE FROM clipboard_history WHERE id = ?", params![id]);
+            let _ = tx.execute("DELETE FROM entry_tags WHERE entry_id = ?", params![id]);
+            let _ = tx.execute("DELETE FROM clipboard_history WHERE id = ?", params![id]);
+        }
+
+        let mut orphans = candidate_files;
+        if let Some(dir) = data_dir {
+            for uri in candidate_uris {
+                let still_used = tx
+                    .query_row(
+                        "SELECT 1 FROM clipboard_history WHERE content = ?1 LIMIT 1",
+                        params![uri],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+                if !still_used {
+                    if let Some(path) = crate::database::resolve_attachment_path(&uri, dir) {
+                        orphans.push(path);
+                    }
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(conn);
+
+        for path in orphans {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
         }
         Ok(())
     }
@@ -219,10 +249,16 @@ impl TagRepository for SqliteTagRepository {
     fn get_entries_by_tag(&self, tag: &str) -> Result<Vec<ClipboardEntry>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare(
-            "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.source_file_path 
-             FROM clipboard_history ch
-             INNER JOIN entry_tags et ON ch.id = et.entry_id
-             WHERE et.tag = ? 
+            "SELECT ch.id, ch.content_type, \
+                    CASE \
+                        WHEN ch.content_type = 'image' AND ch.content LIKE 'data:%' AND ch.content NOT LIKE 'data:image/svg%' THEN '' \
+                        WHEN ch.content_type = 'image' AND ch.content LIKE 'attachment://%' AND ch.preview LIKE 'data:%' THEN '' \
+                        ELSE ch.content \
+                    END, \
+                    ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.source_file_path \
+             FROM clipboard_history ch \
+             INNER JOIN entry_tags et ON ch.id = et.entry_id \
+             WHERE et.tag = ? \
              ORDER BY ch.is_pinned DESC, ch.pinned_order DESC, ch.timestamp DESC",
         ).map_err(|e| e.to_string())?;
         

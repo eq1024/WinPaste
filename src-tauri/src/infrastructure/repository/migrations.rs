@@ -280,6 +280,49 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         conn.execute("INSERT INTO schema_migrations (version) VALUES (12)", [])?;
     }
 
+    // Migration 13: 补充列表排序复合索引并在 FTS 触发器中排除 attachment:// URI
+    if current_version < 13 {
+        conn.execute_batch("
+            CREATE INDEX IF NOT EXISTS idx_clipboard_history_pinned_order_time_id
+                ON clipboard_history (is_pinned, pinned_order, timestamp, id);
+            CREATE INDEX IF NOT EXISTS idx_clipboard_history_type_pinned_time_id
+                ON clipboard_history (content_type, is_pinned, pinned_order, timestamp, id);
+
+            DROP TRIGGER IF EXISTS clipboard_fts_ai;
+            DROP TRIGGER IF EXISTS clipboard_fts_au;
+
+            CREATE TRIGGER clipboard_fts_ai AFTER INSERT ON clipboard_history BEGIN
+                INSERT INTO clipboard_fts(rowid, content, source_app, source_file_path)
+                VALUES (new.id,
+                        CASE WHEN new.content LIKE 'data:%' OR new.content LIKE 'attachment://%' THEN '' ELSE lower(substr(new.content, 1, 100000)) END,
+                        lower(new.source_app),
+                        lower(IFNULL(new.source_file_path, '')));
+            END;
+
+            CREATE TRIGGER clipboard_fts_au AFTER UPDATE ON clipboard_history
+            WHEN new.content <> old.content
+              OR new.source_app <> old.source_app
+              OR IFNULL(new.source_file_path, '') <> IFNULL(old.source_file_path, '')
+            BEGIN
+                DELETE FROM clipboard_fts WHERE rowid = old.id;
+                INSERT INTO clipboard_fts(rowid, content, source_app, source_file_path)
+                VALUES (new.id,
+                        CASE WHEN new.content LIKE 'data:%' OR new.content LIKE 'attachment://%' THEN '' ELSE lower(substr(new.content, 1, 100000)) END,
+                        lower(new.source_app),
+                        lower(IFNULL(new.source_file_path, '')));
+            END;
+
+            DELETE FROM clipboard_fts
+            WHERE rowid IN (SELECT id FROM clipboard_history WHERE content LIKE 'attachment://%');
+
+            INSERT INTO clipboard_fts(rowid, content, source_app, source_file_path)
+            SELECT id, '', lower(source_app), lower(IFNULL(source_file_path, ''))
+            FROM clipboard_history
+            WHERE content LIKE 'attachment://%';
+        ")?;
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (13)", [])?;
+    }
+
     Ok(())
 }
 

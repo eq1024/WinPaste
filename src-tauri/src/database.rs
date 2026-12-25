@@ -51,6 +51,123 @@ pub fn is_text_type(content_type: &str) -> bool {
     matches!(content_type, "text" | "code" | "url" | "rich_text")
 }
 
+pub const ATTACHMENT_PREFIX: &str = "attachment://";
+
+// 大小写不敏感判断是否为托管附件 URI
+pub fn is_attachment_uri(value: &str) -> bool {
+    value
+        .get(..ATTACHMENT_PREFIX.len())
+        .map(|p| p.eq_ignore_ascii_case(ATTACHMENT_PREFIX))
+        .unwrap_or(false)
+}
+
+// 仅允许单段文件名解析到 attachments 目录以防路径穿越
+pub fn resolve_attachment_path(content: &str, data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !is_attachment_uri(content) {
+        return None;
+    }
+    let name = content.get(ATTACHMENT_PREFIX.len()..)?.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
+    }
+    Some(data_dir.join("attachments").join(name))
+}
+
+// 根据图片 MIME 推断落盘扩展名并排除 SVG
+fn image_ext_from_mime(mime_header: &str) -> Option<&'static str> {
+    let lower = mime_header.to_ascii_lowercase();
+    if lower.contains("svg") {
+        None
+    } else if lower.contains("gif") {
+        Some("gif")
+    } else if lower.contains("jpeg") || lower.contains("jpg") || lower.contains("jfif") {
+        Some("jpg")
+    } else if lower.contains("webp") {
+        Some("webp")
+    } else if lower.contains("bmp") {
+        Some("bmp")
+    } else {
+        Some("png")
+    }
+}
+
+// 将二进制图片原子写入 attachments 目录并返回 attachment:// URI
+pub fn save_image_bytes_to_attachment(
+    bytes: &[u8],
+    ext: &str,
+    data_dir: &std::path::Path,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if bytes.is_empty() {
+        return None;
+    }
+    let safe_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let safe_ext = if safe_ext.is_empty() || safe_ext.contains('/') || safe_ext.contains('\\') {
+        "png".to_string()
+    } else {
+        safe_ext
+    };
+
+    let attachments_dir = data_dir.join("attachments");
+    if !attachments_dir.exists() {
+        std::fs::create_dir_all(&attachments_dir).ok()?;
+    }
+
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+
+    let file_name = format!("img_{}.{}", hex, safe_ext);
+    let file_path = attachments_dir.join(&file_name);
+
+    if !file_path.exists() {
+        let tmp_name = format!(
+            ".tmp_{}_{}_{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+            file_name
+        );
+        let tmp_path = attachments_dir.join(tmp_name);
+        {
+            let mut file = std::fs::File::create(&tmp_path).ok()?;
+            if file.write_all(bytes).is_err() || file.flush().is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return None;
+            }
+        }
+        if std::fs::rename(&tmp_path, &file_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            if !file_path.exists() {
+                return None;
+            }
+        }
+    }
+
+    Some(format!("{}{}", ATTACHMENT_PREFIX, file_name))
+}
+
+// 解码 data:image/ URL（SVG 返回 None）并落盘为托管附件
+pub fn save_data_url_to_attachment(data_url: &str, data_dir: &std::path::Path) -> Option<String> {
+    let (header, payload) = data_url.split_once(',')?;
+    let ext = image_ext_from_mime(header)?;
+    let trimmed = payload.trim();
+    let decoded = if trimmed.contains('\r') || trimmed.contains('\n') {
+        let cleaned = trimmed.replace('\r', "").replace('\n', "");
+        base64::engine::general_purpose::STANDARD.decode(cleaned.trim()).ok()?
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(trimmed).ok()?
+    };
+    save_image_bytes_to_attachment(&decoded, ext, data_dir)
+}
+
 fn normalize_text(content: &str) -> String {
     content.trim().replace("\r\n", "\n")
 }
@@ -64,32 +181,59 @@ pub fn calc_text_hash(content: &str) -> u64 {
     hasher.finish()
 }
 
-pub fn calc_image_hash(base64_data: &str) -> Option<i64> {
-    let parts: Vec<&str> = base64_data.splitn(2, ',').collect();
-    let payload = if parts.len() == 2 { parts[1] } else { base64_data };
-    let payload_clean = payload.replace("\r", "").replace("\n", "");
-    
-    use base64::Engine;
-    let decoded = base64::engine::general_purpose::STANDARD.decode(payload_clean.trim()).ok()?;
-
-    let img = image::load_from_memory(&decoded).ok()?;
-    let thumb = img.resize_exact(32, 32, image::imageops::FilterType::Nearest);
-    
+// 基于已解码图像计算 32x32 缩略像素哈希以保持与历史 content_hash 一致
+pub fn calc_image_hash_from_dynamic(img: &image::DynamicImage) -> i64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    let thumb = img.resize_exact(32, 32, image::imageops::FilterType::Nearest);
     let mut hasher = DefaultHasher::new();
     thumb.as_bytes().hash(&mut hasher);
-    Some(hasher.finish() as i64)
+    hasher.finish() as i64
+}
+
+// 直接从 RGBA 原始像素计算图片哈希以避免 PNG 往返编解码
+pub fn calc_image_hash_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<i64> {
+    let buf = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
+    let img = image::DynamicImage::ImageRgba8(buf);
+    Some(calc_image_hash_from_dynamic(&img))
+}
+
+pub fn calc_image_hash_from_bytes(bytes: &[u8]) -> Option<i64> {
+    let img = image::load_from_memory(bytes).ok()?;
+    Some(calc_image_hash_from_dynamic(&img))
+}
+
+pub fn calc_image_hash_from_path(path: &std::path::Path) -> Option<i64> {
+    let img = image::open(path).ok()?;
+    Some(calc_image_hash_from_dynamic(&img))
+}
+
+pub fn calc_image_hash(base64_data: &str) -> Option<i64> {
+    let payload = base64_data
+        .split_once(',')
+        .map(|(_, p)| p)
+        .unwrap_or(base64_data)
+        .trim();
+    let decoded = if payload.contains('\r') || payload.contains('\n') {
+        let cleaned = payload.replace('\r', "").replace('\n', "");
+        base64::engine::general_purpose::STANDARD.decode(cleaned.trim()).ok()?
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(payload).ok()?
+    };
+    calc_image_hash_from_bytes(&decoded)
 }
 
 pub fn init_db(path: &str) -> Result<Connection> {
     let conn = Connection::open(path)?;
     
-    // Performance and space pragmas
+    // 使用 INCREMENTAL 回收并配合 WAL/缓存参数避免删除时全库搬页
     conn.execute_batch("
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
-        PRAGMA auto_vacuum = FULL;
+        PRAGMA auto_vacuum = INCREMENTAL;
+        PRAGMA cache_size = -16000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA busy_timeout = 5000;
     ")?;
     
     // Run migrations
@@ -454,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn test_data_url_image_stays_in_database() {
+    fn test_data_url_image_without_data_dir_stays_in_database() {
         let conn = setup_test_db();
 
         let mut png_bytes = Vec::new();
@@ -489,20 +633,146 @@ mod tests {
 
         let conn_arc = Arc::new(Mutex::new(conn));
         let repo = SqliteClipboardRepository::new(conn_arc);
+
+        let id = repo.save(&entry, None).expect("保存失败");
+        assert!(id > 0);
+        let stored = repo.get_entry_content(id).unwrap().unwrap();
+        assert_eq!(stored, data_url);
+    }
+
+    #[test]
+    fn test_data_url_image_externalizes_to_attachment_and_ref_counts() {
+        let conn = setup_test_db();
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .unwrap();
+        }
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+
+        let entry = ClipboardEntry {
+            id: 0,
+            content_type: "image".to_string(),
+            content: data_url.clone(),
+            html_content: None,
+            source_app: "PixPin".to_string(),
+            source_app_path: None,
+            source_file_path: None,
+            timestamp: 123456789,
+            preview: "[Image Content]".to_string(),
+            is_pinned: false,
+            tags: vec![],
+            use_count: 0,
+            is_external: false,
+            pinned_order: 0,
+            file_preview_exists: true,
+        };
+
+        let conn_arc = Arc::new(Mutex::new(conn));
+        let repo = SqliteClipboardRepository::new(conn_arc.clone());
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let data_dir = std::env::temp_dir().join(format!("winpaste_db_test_{}_{}", std::process::id(), nanos));
 
-        let id = repo.save(&entry, Some(&data_dir)).expect("保存失败");
-        assert!(id > 0);
+        let id1 = repo.save(&entry, Some(&data_dir)).expect("保存第一条失败");
+        let id2 = repo.save(&entry, Some(&data_dir)).expect("保存第二条失败");
+        assert!(id1 > 0 && id2 > 0);
 
+        let uri = repo.get_entry_content(id1).unwrap().unwrap();
+        assert!(is_attachment_uri(&uri));
+        let file_path = resolve_attachment_path(&uri, &data_dir).unwrap();
+        assert!(file_path.exists());
+
+        // 列表查询应跳过已带缩略图的 attachment:// 原路径并携带持久化缩略图
         let history = repo.get_history(10, 0, None).expect("获取历史失败");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].content, data_url);
+        assert_eq!(history.len(), 2);
+        assert!(history[0].preview.starts_with("data:image/"));
+        assert_eq!(history[0].content, "");
         assert!(!history[0].is_external);
-        assert!(!data_dir.join("attachments").exists());
+
+        // 搜索不应命中 attachment:// URI 字符串本身
+        assert!(repo.search("attachment", 20).unwrap().is_empty());
+        assert!(repo.search("png", 20).unwrap().is_empty());
+
+        // 两条记录共享同一附件时删除一条不得删除物理文件
+        repo.delete(id1, Some(&data_dir)).expect("删除第一条失败");
+        assert!(file_path.exists());
+
+        // 删除最后一条引用时应清理物理文件
+        repo.delete(id2, Some(&data_dir)).expect("删除第二条失败");
+        assert!(!file_path.exists());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn test_clear_and_collect_orphans_preserves_pinned_attachments() {
+        let conn = setup_test_db();
+        let mut png_a = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut png_a);
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .unwrap();
+        }
+        let mut png_b = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut png_b);
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]))
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .unwrap();
+        }
+        let url_a = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png_a));
+        let url_b = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png_b));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("winpaste_clear_test_{}_{}", std::process::id(), nanos));
+
+        let repo = SqliteClipboardRepository::new(Arc::new(Mutex::new(conn)));
+        let base_entry = |content: String, is_pinned: bool| ClipboardEntry {
+            id: 0,
+            content_type: "image".to_string(),
+            content,
+            html_content: None,
+            source_app: "PixPin".to_string(),
+            source_app_path: None,
+            source_file_path: None,
+            timestamp: 123456789,
+            preview: "[Image Content]".to_string(),
+            is_pinned,
+            tags: vec![],
+            use_count: 0,
+            is_external: false,
+            pinned_order: 0,
+            file_preview_exists: true,
+        };
+
+        let id_pinned = repo.save(&base_entry(url_a.clone(), true), Some(&data_dir)).unwrap();
+        let id_shared_unpinned = repo.save(&base_entry(url_a, false), Some(&data_dir)).unwrap();
+        let id_orphan = repo.save(&base_entry(url_b, false), Some(&data_dir)).unwrap();
+
+        let uri_pinned = repo.get_entry_content(id_pinned).unwrap().unwrap();
+        let uri_orphan = repo.get_entry_content(id_orphan).unwrap().unwrap();
+        let path_pinned = resolve_attachment_path(&uri_pinned, &data_dir).unwrap();
+        let path_orphan = resolve_attachment_path(&uri_orphan, &data_dir).unwrap();
+
+        let orphans = repo.clear_and_collect_orphans(Some(&data_dir)).unwrap();
+        assert!(orphans.contains(&path_orphan));
+        assert!(!orphans.contains(&path_pinned));
+        assert!(repo.get_entry_content(id_pinned).unwrap().is_some());
+        assert!(repo.get_entry_content(id_shared_unpinned).unwrap().is_none());
+        assert!(repo.get_entry_content(id_orphan).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

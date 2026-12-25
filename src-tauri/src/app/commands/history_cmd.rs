@@ -1,11 +1,19 @@
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use crate::app_state::{SessionHistory, AppDataDir};
-use crate::database::DbState;
+use crate::database::{DbState, is_attachment_uri, resolve_attachment_path};
 use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
 use crate::infrastructure::repository::tag_repo::TagRepository;
 use crate::domain::models::{ClipboardEntry, starts_with_ci};
 use crate::error::{AppResult, AppError};
-use crate::services::clipboard::{build_entry_preview, derive_rich_text_content, truncate_html_for_preview};
+use crate::services::clipboard::{
+    build_entry_preview,
+    build_image_preview_data_url,
+    build_image_preview_from_dynamic,
+    build_image_thumbnail_from_dynamic,
+    decode_data_url_bytes,
+    derive_rich_text_content,
+    truncate_html_for_preview,
+};
 
 fn normalize_rich_text_item_content(item: &mut ClipboardEntry) {
     if item.content_type != "rich_text" {
@@ -21,23 +29,12 @@ fn normalize_rich_text_item_content(item: &mut ClipboardEntry) {
 /// Per-session cache of generated list thumbnails (`entry_id -> data URL`).
 static IMAGE_THUMB_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, String>>> =
     std::sync::OnceLock::new();
-/// Upper bound on the bytes held by the pending thumbnail backlog.
-///
-/// Each queued job owns a full (multi-MB) base64 payload, so an unbounded queue
-/// over a few pages of screenshots reproduces the very memory blowup this
-/// module exists to prevent. The oldest jobs are evicted first: they came from
-/// an earlier page load and get re-queued on the next one, so a tile never
-/// stays empty permanently — it just waits for the backlog to drain.
-const IMAGE_THUMB_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
+// 仅保存待生成缩略图的 entry_id 队列，避免在内存中堆积多 MB 图片原数据
+const IMAGE_THUMB_QUEUE_MAX_ITEMS: usize = 2000;
 
-/// Queue + bounded worker pool for background thumbnail decoding (multi-MB
-/// images). Results are streamed back via `clipboard-thumbnail`, so list and
-/// search responses never wait for the image decode.
 struct ThumbQueue {
-    items: std::collections::VecDeque<(i64, String)>,
-    /// Mirrors `items` so de-duping is O(1) instead of a linear scan.
+    items: std::collections::VecDeque<i64>,
     ids: std::collections::HashSet<i64>,
-    bytes: usize,
 }
 
 static IMAGE_THUMB_QUEUE: std::sync::OnceLock<std::sync::Mutex<ThumbQueue>> =
@@ -50,7 +47,6 @@ fn thumb_queue() -> &'static std::sync::Mutex<ThumbQueue> {
         std::sync::Mutex::new(ThumbQueue {
             items: std::collections::VecDeque::new(),
             ids: std::collections::HashSet::new(),
-            bytes: 0,
         })
     })
 }
@@ -111,6 +107,27 @@ fn clear_hover_preview_cache() {
     cache.lock().unwrap().clear();
 }
 
+// 清理全部缩略图、悬停预览缓存及待处理解码队列
+pub fn clear_thumbnail_caches() {
+    let thumb_cache = IMAGE_THUMB_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    thumb_cache.lock().unwrap().clear();
+    clear_hover_preview_cache();
+    let mut q = thumb_queue().lock().unwrap();
+    q.items.clear();
+    q.ids.clear();
+}
+
+// 失效单条图片相关的全部内存缓存与队列任务
+pub fn invalidate_image_caches(entry_id: i64) {
+    let thumb_cache = IMAGE_THUMB_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    thumb_cache.lock().unwrap().remove(&entry_id);
+    invalidate_hover_preview(entry_id);
+    let mut q = thumb_queue().lock().unwrap();
+    if q.ids.remove(&entry_id) {
+        q.items.retain(|id| *id != entry_id);
+    }
+}
+
 fn ensure_thumbnail_workers() {
     let Some(app) = crate::GLOBAL_APP_HANDLE.get().cloned() else { return };
     if thumb_queue().lock().unwrap().items.is_empty() {
@@ -128,24 +145,63 @@ fn ensure_thumbnail_workers() {
     }
 }
 
+fn load_dynamic_image_for_entry(
+    content: &str,
+    data_dir: &std::path::Path,
+) -> Option<image::DynamicImage> {
+    if is_attachment_uri(content) {
+        let path = resolve_attachment_path(content, data_dir)?;
+        image::open(path).ok()
+    } else if content.starts_with("data:") {
+        let (bytes, _) = decode_data_url_bytes(content)?;
+        image::load_from_memory(&bytes).ok()
+    } else {
+        image::open(content).ok()
+    }
+}
+
 fn thumbnail_worker_loop(app: tauri::AppHandle) {
     loop {
-        let Some((entry_id, content)) = dequeue_thumbnail() else { break };
-        if let Some(thumb) = crate::services::clipboard::build_image_thumbnail_data_url(&content, 160) {
-            let thumb = store_cached_thumbnail(entry_id, thumb);
-            let _ = app.emit("clipboard-thumbnail", (entry_id, thumb));
+        let Some(entry_id) = dequeue_thumbnail() else { break };
+
+        let content_opt = if entry_id < 0 {
+            app.try_state::<SessionHistory>().and_then(|s| {
+                s.0.lock()
+                    .ok()
+                    .and_then(|guard| guard.iter().find(|i| i.id == entry_id).map(|i| i.content.clone()))
+            })
+        } else {
+            app.try_state::<DbState>().and_then(|db| db.repo.get_entry_content(entry_id).ok().flatten())
+        };
+
+        let Some(content) = content_opt else { continue };
+        if starts_with_ci(&content, "data:image/svg") || content.is_empty() {
+            continue;
         }
-        // Pre-generate the hover preview while the image decode is still warm,
-        // so the first hover on a large screenshot is already cached. Small
-        // payloads pass through as-is (keeps animated GIFs) and are cheap
-        // enough to generate on demand.
-        if content.len() > HOVER_PREVIEW_ORIGINAL_MAX_CHARS
-            && read_cached_hover_preview(entry_id).is_none()
-        {
-            if let Some(preview) =
-                crate::services::clipboard::build_image_preview_data_url(&content, HOVER_PREVIEW_MAX_DIM)
+
+        let data_dir = match app.try_state::<AppDataDir>() {
+            Some(d) => d.0.lock().unwrap().clone(),
+            None => continue,
+        };
+
+        if let Some(dyn_img) = load_dynamic_image_for_entry(&content, &data_dir) {
+            if let Some(thumb) = build_image_thumbnail_from_dynamic(&dyn_img, 160) {
+                let thumb = store_cached_thumbnail(entry_id, thumb);
+                if entry_id > 0 {
+                    if let Some(db) = app.try_state::<DbState>() {
+                        let _ = db.repo.update_entry_preview_if_empty(entry_id, &thumb);
+                    }
+                }
+                let _ = app.emit("clipboard-thumbnail", (entry_id, thumb));
+            }
+
+            // 复用同一次已解码图像预生成悬停预览，避免二次完整解码
+            if read_cached_hover_preview(entry_id).is_none()
+                && (dyn_img.width() > HOVER_PREVIEW_MAX_DIM || dyn_img.height() > HOVER_PREVIEW_MAX_DIM)
             {
-                store_cached_hover_preview(entry_id, preview);
+                if let Some(preview) = build_image_preview_from_dynamic(&dyn_img, HOVER_PREVIEW_MAX_DIM) {
+                    store_cached_hover_preview(entry_id, preview);
+                }
             }
         }
     }
@@ -154,76 +210,71 @@ fn thumbnail_worker_loop(app: tauri::AppHandle) {
     ensure_thumbnail_workers();
 }
 
-/// Take the next pending job, keeping the byte/id bookkeeping in sync.
-fn dequeue_thumbnail() -> Option<(i64, String)> {
+fn dequeue_thumbnail() -> Option<i64> {
     let mut q = thumb_queue().lock().unwrap();
-    let item = q.items.pop_front()?;
-    q.ids.remove(&item.0);
-    q.bytes = q.bytes.saturating_sub(item.1.len());
-    Some(item)
+    let id = q.items.pop_front()?;
+    q.ids.remove(&id);
+    Some(id)
 }
 
-/// Push a job, evicting the oldest backlog entries until the queue is back
-/// under `max_bytes`. Split out from [`enqueue_thumbnail`] so the eviction
-/// policy is testable without mutating global state.
-fn push_thumbnail_job(q: &mut ThumbQueue, entry_id: i64, content: String, max_bytes: usize) {
-    // Dedupe: the same entry may appear in two overlapping list loads.
+fn push_thumbnail_job(q: &mut ThumbQueue, entry_id: i64, max_items: usize) {
     if !q.ids.insert(entry_id) {
         return;
     }
-    q.bytes += content.len();
-    q.items.push_back((entry_id, content));
-
-    while q.bytes > max_bytes {
-        match q.items.pop_front() {
-            Some((id, payload)) => {
-                q.ids.remove(&id);
-                q.bytes = q.bytes.saturating_sub(payload.len());
-            }
-            None => {
-                q.bytes = 0;
-                break;
-            }
+    q.items.push_back(entry_id);
+    while q.items.len() > max_items {
+        if let Some(id) = q.items.pop_front() {
+            q.ids.remove(&id);
+        } else {
+            break;
         }
     }
 }
 
-/// Queue a thumbnail generation. The worker pool streams results via the
-/// `clipboard-thumbnail` event, so list/search responses never wait for the
-/// (multi-MB) image decode.
-fn enqueue_thumbnail(entry_id: i64, content: String) {
+fn enqueue_thumbnail(entry_id: i64) {
     {
         let mut q = thumb_queue().lock().unwrap();
-        push_thumbnail_job(&mut q, entry_id, content, IMAGE_THUMB_QUEUE_MAX_BYTES);
+        push_thumbnail_job(&mut q, entry_id, IMAGE_THUMB_QUEUE_MAX_ITEMS);
     }
     ensure_thumbnail_workers();
 }
 
-/// Trim an entry for list display.
-///
-/// `data:` image payloads are multi-MB base64 — shipping a full default page
-/// over IPC made "clear the search box" freeze the panel (a 201-item page with
-/// a few screenshots is 20+ MB). The list only needs the thumbnail, which is
-/// served via `preview` (from the session cache, or generated in the background
-/// and streamed back); the full content is fetched lazily by id through
-/// `get_clipboard_content` (copy/paste/open already resolve it server-side).
-/// SVG data URLs are tiny and kept as-is (no decoder for them anyway).
-fn list_ready_entry(mut entry: ClipboardEntry) -> ClipboardEntry {
-    if entry.content_type == "image"
-        && starts_with_ci(&entry.content, "data:")
-        && !starts_with_ci(&entry.content, "data:image/svg")
+// 统一瘦身列表与实时推送条目，确保多 MB 图片原数据绝不发往前端
+pub fn prepare_entry_for_ui(mut entry: ClipboardEntry) -> ClipboardEntry {
+    if (entry.content_type == "text"
+        || entry.content_type == "code"
+        || entry.content_type == "url"
+        || entry.content_type == "rich_text")
+        && entry.content.chars().count() > 2000
     {
-        if !entry.preview.starts_with("data:") {
-            if let Some(thumb) = read_cached_thumbnail(entry.id) {
-                entry.preview = thumb;
-            } else {
-                // Move the payload into a background task; the response uses
-                // the placeholder and the tile fills in when the event lands.
-                let content = std::mem::take(&mut entry.content);
-                enqueue_thumbnail(entry.id, content);
-            }
+        entry.content = format!(
+            "{}... [Truncated for speed]",
+            entry.content.chars().take(2000).collect::<String>()
+        );
+    }
+    if let Some(ref html) = entry.html_content {
+        if html.chars().count() > 5000 {
+            entry.html_content = truncate_html_for_preview(html);
         }
-        entry.content = String::new();
+    }
+    list_ready_entry(entry)
+}
+
+fn list_ready_entry(mut entry: ClipboardEntry) -> ClipboardEntry {
+    if entry.content_type == "image" && !starts_with_ci(&entry.content, "data:image/svg") {
+        let is_managed = entry.content.is_empty()
+            || starts_with_ci(&entry.content, "data:")
+            || is_attachment_uri(&entry.content);
+        if is_managed {
+            if entry.preview.starts_with("data:") {
+                store_cached_thumbnail(entry.id, entry.preview.clone());
+            } else if let Some(thumb) = read_cached_thumbnail(entry.id) {
+                entry.preview = thumb;
+            } else if entry.id != 0 {
+                enqueue_thumbnail(entry.id);
+            }
+            entry.content = String::new();
+        }
     }
     entry
 }
@@ -366,8 +417,8 @@ pub async fn search_clipboard_history(
 }
 
 #[tauri::command]
-pub fn delete_clipboard_entry(
-    state: State<'_, DbState>,
+pub async fn delete_clipboard_entry(
+    app_handle: tauri::AppHandle,
     session: State<'_, SessionHistory>,
     app_data: State<'_, AppDataDir>,
     id: i64,
@@ -376,30 +427,87 @@ pub fn delete_clipboard_entry(
         let mut session_items = session.inner().0.lock().unwrap();
         session_items.retain(|item| item.id != id);
     }
-    // SQLite rowids are reused after delete; drop the stale preview so a new
-    // entry that takes over this id never shows the old image.
-    invalidate_hover_preview(id);
+    invalidate_image_caches(id);
 
     if id > 0 {
-        let data_dir = app_data.0.lock().unwrap();
-        state.repo.delete(id, Some(&data_dir))?;
+        let data_dir = app_data.0.lock().unwrap().clone();
+        let app_clone = app_handle.clone();
+        let orphans = tauri::async_runtime::spawn_blocking(move || -> AppResult<Vec<std::path::PathBuf>> {
+            let state = app_clone.state::<DbState>();
+            let conn = state.conn.lock().unwrap();
+            let paths = state.repo.delete_collect_orphans_with_conn(&conn, id, Some(&data_dir))?;
+            Ok(paths)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+
+        if !orphans.is_empty() {
+            std::thread::spawn(move || {
+                for path in orphans {
+                    if path.exists() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            });
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn clear_clipboard_history(
-    state: State<'_, DbState>,
+pub async fn clear_clipboard_history(
+    app_handle: tauri::AppHandle,
     session: State<'_, SessionHistory>,
-    app_data: State<'_, AppDataDir>
+    app_data: State<'_, AppDataDir>,
 ) -> AppResult<()> {
     {
         let mut session_items = session.inner().0.lock().unwrap();
         session_items.retain(|item| item.is_pinned || !item.tags.is_empty());
     }
-    clear_hover_preview_cache();
-    let data_dir = app_data.0.lock().unwrap();
-    state.repo.clear(Some(&data_dir)).map_err(AppError::from)
+    clear_thumbnail_caches();
+
+    let data_dir = app_data.0.lock().unwrap().clone();
+    let app_clone = app_handle.clone();
+    let orphans = tauri::async_runtime::spawn_blocking(move || -> AppResult<Vec<std::path::PathBuf>> {
+        let state = app_clone.state::<DbState>();
+        let paths = state.repo.clear_and_collect_orphans(Some(&data_dir)).map_err(AppError::from)?;
+        Ok(paths)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    // 异步删除孤立附件并增量回收数据库空间，不阻塞命令返回
+    let app_bg = app_handle.clone();
+    std::thread::spawn(move || {
+        for path in orphans {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        if let Some(state) = app_bg.try_state::<DbState>() {
+            for _ in 0..8 {
+                let freed = {
+                    let Ok(conn) = state.conn.lock() else { break };
+                    let before: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap_or(0);
+                    if before <= 0 {
+                        break;
+                    }
+                    let _ = conn.execute_batch("PRAGMA incremental_vacuum(512);");
+                    let after: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap_or(0);
+                    before - after
+                };
+                if freed <= 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            if let Ok(conn) = state.conn.lock() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+        }
+    });
+
+    Ok(())
 }
 
 /// 判断外部条目（文件/视频/图片路径）的源文件是否已丢失。
@@ -434,14 +542,13 @@ fn external_path_exists(raw: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn clear_invalid_file_entries(
-    state: State<'_, DbState>,
+pub async fn clear_invalid_file_entries(
+    app_handle: tauri::AppHandle,
     session: State<'_, SessionHistory>,
     app_data: State<'_, AppDataDir>,
 ) -> AppResult<usize> {
     let mut removed = 0usize;
 
-    // 1. 清理会话内（未持久化）的失效条目
     {
         let mut session_items = session.inner().0.lock().unwrap();
         let before = session_items.len();
@@ -449,37 +556,60 @@ pub fn clear_invalid_file_entries(
         removed += before - session_items.len();
     }
 
-    // 2. 清理数据库中的失效条目
     let data_dir = app_data.0.lock().unwrap().clone();
-    let conn = state.conn.lock().unwrap();
-    let candidate_ids: Vec<i64> = {
-        let mut stmt = conn
-            .prepare("SELECT id, content FROM clipboard_history WHERE is_external = 1")
-            .map_err(AppError::from)?;
-        let rows = stmt
-            .query_map([], |row| {
-                let id: i64 = row.get(0)?;
-                let content: String = row.get(1)?;
-                Ok((id, content))
-            })
-            .map_err(AppError::from)?;
-        let mut ids = Vec::new();
-        for row in rows {
-            let (id, content) = row.map_err(AppError::from)?;
-            if external_entry_paths_missing(&content) {
-                ids.push(id);
-            }
-        }
-        ids
-    };
+    let app_clone = app_handle.clone();
+    let (db_removed, orphans) = tauri::async_runtime::spawn_blocking(move || -> AppResult<(usize, Vec<std::path::PathBuf>)> {
+        let state = app_clone.state::<DbState>();
+        let candidates: Vec<(i64, String)> = {
+            let conn = state.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, content FROM clipboard_history WHERE is_external = 1")
+                .map_err(AppError::from)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(AppError::from)?;
+            rows.filter_map(Result::ok).collect()
+        };
 
-    for id in candidate_ids {
-        if state.repo.delete_with_conn(&conn, id, Some(&data_dir)).is_ok() {
-            removed += 1;
+        // 在 DB 锁外做磁盘存在性检查
+        let missing_ids: Vec<i64> = candidates
+            .into_iter()
+            .filter_map(|(id, content)| external_entry_paths_missing(&content).then_some(id))
+            .collect();
+
+        if missing_ids.is_empty() {
+            return Ok((0, Vec::new()));
         }
+
+        let mut deleted = 0usize;
+        let mut orphan_paths = Vec::new();
+        {
+            let mut conn = state.conn.lock().unwrap();
+            let tx = conn.transaction().map_err(AppError::from)?;
+            for id in missing_ids {
+                if let Ok(mut paths) = state.repo.delete_collect_orphans_with_conn(&tx, id, Some(&data_dir)) {
+                    orphan_paths.append(&mut paths);
+                    deleted += 1;
+                }
+            }
+            tx.commit().map_err(AppError::from)?;
+        }
+        Ok((deleted, orphan_paths))
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    if !orphans.is_empty() {
+        std::thread::spawn(move || {
+            for path in orphans {
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        });
     }
 
-    Ok(removed)
+    Ok(removed + db_removed)
 }
 
 #[tauri::command]
@@ -555,6 +685,7 @@ pub fn create_new_tag(state: State<'_, DbState>, tag_name: String) -> AppResult<
 pub async fn get_clipboard_content(
     state: State<'_, DbState>,
     session: State<'_, SessionHistory>,
+    app_data: State<'_, AppDataDir>,
     id: i64,
 ) -> AppResult<String> {
     {
@@ -577,6 +708,12 @@ pub async fn get_clipboard_content(
             let normalized = derive_rich_text_content(&content, html_content.as_deref());
             if !normalized.trim().is_empty() {
                 return Ok(normalized);
+            }
+        }
+        if is_attachment_uri(&content) {
+            let data_dir = app_data.0.lock().unwrap().clone();
+            if let Some(path) = resolve_attachment_path(&content, &data_dir) {
+                return Ok(path.to_string_lossy().to_string());
             }
         }
         return Ok(content);
@@ -602,6 +739,7 @@ pub async fn get_clipboard_content(
 pub async fn get_hover_preview_image(
     state: State<'_, DbState>,
     session: State<'_, SessionHistory>,
+    app_data: State<'_, AppDataDir>,
     id: i64,
 ) -> AppResult<String> {
     if let Some(cached) = read_cached_hover_preview(id) {
@@ -615,7 +753,7 @@ pub async fn get_hover_preview_image(
             .find(|i| i.id == id)
             .map(|i| i.content.clone())
     };
-    let content = match content {
+    let mut content = match content {
         Some(c) => c,
         None => match state.repo.get_entry_content_with_html(id).map_err(AppError::from)? {
             Some((c, content_type, _)) if content_type == "image" => c,
@@ -624,27 +762,24 @@ pub async fn get_hover_preview_image(
         },
     };
 
-    // Small embedded payloads pass through unchanged (fast enough, and it keeps
-    // animated GIFs exact). Local file paths are almost always resized: the
-    // underlying file can be arbitrarily large and the preview webview would
-    // otherwise decode it whole. Small GIF files keep their animation too.
+    if is_attachment_uri(&content) {
+        let data_dir = app_data.0.lock().unwrap().clone();
+        if let Some(path) = resolve_attachment_path(&content, &data_dir) {
+            content = path.to_string_lossy().to_string();
+        }
+    }
+
     let is_gif = if content.starts_with("data:") {
         content.starts_with("data:image/gif")
     } else {
-        // Local path: ASCII lowercasing on a short string is cheap.
         content.to_ascii_lowercase().ends_with(".gif")
     };
     if content.len() <= HOVER_PREVIEW_ORIGINAL_MAX_CHARS && (content.starts_with("data:") || is_gif) {
         return Ok(content);
     }
 
-    // Decode + downscale + encode is CPU heavy; do it off the async runtime so
-    // scheduled tasks (events, other commands) are not stalled. On decode
-    // failure (SVG, corrupt file) the original src is returned so the preview
-    // webview can still try to render it.
     let (preview, original) = tauri::async_runtime::spawn_blocking(move || {
-        let preview =
-            crate::services::clipboard::build_image_preview_data_url(&content, HOVER_PREVIEW_MAX_DIM);
+        let preview = build_image_preview_data_url(&content, HOVER_PREVIEW_MAX_DIM);
         (preview, content)
     })
     .await
@@ -741,54 +876,31 @@ mod tests {
         assert_eq!(out.content, ext.content); // path content stays
     }
 
-    /// The pending backlog owns full base64 payloads, so it must stay under a
-    /// byte cap — several pages of screenshots would otherwise pin hundreds of
-    /// MB (the original freeze symptom). Oldest jobs are the ones evicted.
     #[test]
-    fn thumbnail_backlog_is_capped_by_evicting_oldest() {
-        let mut q = ThumbQueue {
-            items: std::collections::VecDeque::new(),
-            ids: std::collections::HashSet::new(),
-            bytes: 0,
-        };
-        let payload = "x".repeat(1024);
-        for id in 1..=10 {
-            push_thumbnail_job(&mut q, id, payload.clone(), 4 * 1024);
-        }
-
-        assert_eq!(q.bytes, 4 * 1024);
-        assert_eq!(q.items.len(), 4);
-        // The newest jobs survive; the ones queued first were dropped.
-        assert_eq!(
-            q.items.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![7, 8, 9, 10]
-        );
-        assert!(q.ids.contains(&10));
-        assert!(!q.ids.contains(&1));
+    fn list_ready_strips_attachment_uri_and_uses_preview() {
+        let mut entry = image_entry(10, "attachment://img_deadbeef01234567.png".to_string());
+        entry.preview = "data:image/webp;base64,UklGRg==".to_string();
+        let out = list_ready_entry(entry);
+        assert_eq!(out.content, "");
+        assert_eq!(out.preview, "data:image/webp;base64,UklGRg==");
     }
 
-    /// Re-queueing the same entry must not double-count its bytes, and an entry
-    /// evicted from a full backlog must be accepted again afterwards.
     #[test]
-    fn thumbnail_backlog_dedupes_and_reaccepts_evicted_ids() {
+    fn thumbnail_queue_dedupes_and_caps_by_count() {
         let mut q = ThumbQueue {
             items: std::collections::VecDeque::new(),
             ids: std::collections::HashSet::new(),
-            bytes: 0,
         };
-        let payload = "x".repeat(1024);
-        push_thumbnail_job(&mut q, 1, payload.clone(), 4 * 1024);
-        push_thumbnail_job(&mut q, 1, payload.clone(), 4 * 1024);
-        assert_eq!(q.bytes, 1024);
+        push_thumbnail_job(&mut q, 1, 4);
+        push_thumbnail_job(&mut q, 1, 4);
         assert_eq!(q.items.len(), 1);
 
         for id in 2..=10 {
-            push_thumbnail_job(&mut q, id, payload.clone(), 4 * 1024);
+            push_thumbnail_job(&mut q, id, 4);
         }
-        assert!(!q.ids.contains(&1)); // evicted once the cap was reached
-
-        push_thumbnail_job(&mut q, 1, payload, 4 * 1024);
-        assert!(q.ids.contains(&1));
-        assert!(q.bytes <= 4 * 1024);
+        assert_eq!(q.items.len(), 4);
+        assert_eq!(q.items.iter().copied().collect::<Vec<_>>(), vec![7, 8, 9, 10]);
+        assert!(!q.ids.contains(&1));
+        assert!(q.ids.contains(&10));
     }
 }

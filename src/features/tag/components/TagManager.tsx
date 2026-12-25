@@ -24,11 +24,13 @@ interface TagInfo {
 // <img src=""> fires onError and leaves a broken tile, so return null and let
 // the caller draw a placeholder instead.
 const getCardImageSrc = (item: ClipboardEntry): string | null => {
+    if (item.preview?.startsWith('data:')) return item.preview;
+    const cached = peekRecentThumb(item.id);
+    if (cached) return cached;
     if (item.content) {
         return item.content.startsWith('data:') ? item.content : convertFileSrc(item.content);
     }
-    if (item.preview?.startsWith('data:')) return item.preview;
-    return peekRecentThumb(item.id) ?? null;
+    return null;
 };
 
 export default function TagManager({ t, theme }: TagManagerProps) {

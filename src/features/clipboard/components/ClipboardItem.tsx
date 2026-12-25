@@ -350,9 +350,13 @@ const ClipboardItem = ({
     // fetched on demand); external images keep their file path as src. The
     // thumbnail may still be in flight (background generation) — check the
     // recent-thumb cache for late arrivals.
-    const listImageSrc = item.content
-        ? (item.content.startsWith("data:") ? item.content : (toTauriLocalImageSrc(item.content) || convertFileSrc(item.content)))
-        : (item.preview?.startsWith("data:") ? item.preview : (peekRecentThumb(item.id) ?? ""));
+    // 列表优先展示持久化或异步回填的缩略图，仅在 SVG 或外部文件时回退 content
+    const listImageSrc = item.preview?.startsWith("data:")
+        ? item.preview
+        : (peekRecentThumb(item.id)
+            ?? (item.content
+                ? (item.content.startsWith("data:") ? item.content : (toTauriLocalImageSrc(item.content) || convertFileSrc(item.content)))
+                : ""));
 
     // A base64 image whose thumbnail has not streamed in yet has no src to
     // render. Rendering <img src=""> would fire onError, which sets
@@ -523,5 +527,5 @@ const ClipboardItem = ({
 };
 
 export default memo(ClipboardItem, (prev, next) => {
-    return prev.index === next.index && prev.item.id === next.item.id && prev.item.timestamp === next.item.timestamp && prev.item.content === next.item.content && prev.item.is_pinned === next.item.is_pinned && prev.item.tags === next.item.tags && prev.item.file_preview_exists === next.item.file_preview_exists;
+    return prev.index === next.index && prev.item.id === next.item.id && prev.item.timestamp === next.item.timestamp && prev.item.content === next.item.content && prev.item.preview === next.item.preview && prev.item.is_pinned === next.item.is_pinned && prev.item.tags === next.item.tags && prev.item.file_preview_exists === next.item.file_preview_exists;
 });

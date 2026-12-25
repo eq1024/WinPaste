@@ -12,6 +12,7 @@ use crate::infrastructure::repository::tag_repo::SqliteTagRepository;
 use crate::infrastructure::repository::sticky_repo::SqliteStickyRepository;
 use crate::services::encryption_queue::init_encryption_queue;
 use crate::services::sensitive_align::spawn_sensitive_alignment;
+use crate::services::image_migrator::spawn_image_externalization;
 use crate::infrastructure::windows_ext::WindowExt;
 use crate::app::window_manager::toggle_window;
 #[cfg(target_os = "windows")]
@@ -81,6 +82,7 @@ pub fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     setup_state(app, conn_arc.clone(), search_conn, &settings, app_dir.clone());
     app.manage(EncryptionQueueState(init_encryption_queue(app_handle.clone())));
     spawn_sensitive_alignment(app_handle.clone());
+    spawn_image_externalization(app_handle.clone());
     
     // 6. Window Initialization (Pinned/Focus)
     setup_main_window(app, &settings);

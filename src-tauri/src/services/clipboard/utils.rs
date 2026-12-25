@@ -1,4 +1,3 @@
-use crate::domain::models::ClipboardEntry;
 use crate::database::save_image_to_file;
 use base64::{engine::general_purpose, Engine as _};
 use regex::Regex;
@@ -390,32 +389,71 @@ pub fn build_entry_preview(content_type: &str, content: &str, html_content: Opti
     }
 }
 
-/// Build a small PNG thumbnail data URL from an image `data:` URL (or a local
-/// file path), capped to `max_dim` px on the longest edge.
-/// Used to serve lightweight list thumbnails for `data:` image entries whose
-/// full multi-MB payload is only fetched on demand (copy/paste/preview).
-/// Returns None when the image cannot be decoded (e.g. SVG — the image crate
-/// has no SVG decoder; callers keep the original content for those).
-pub fn build_image_thumbnail_data_url(source: &str, max_dim: u32) -> Option<String> {
+// 解码 data:image/ URL 返回原始字节和推断扩展名（SVG 返回 None）
+pub fn decode_data_url_bytes(data_url: &str) -> Option<(Vec<u8>, String)> {
+    let (header, payload) = data_url.split_once(',')?;
+    let lower = header.to_ascii_lowercase();
+    let ext = if lower.contains("svg") {
+        return None;
+    } else if lower.contains("gif") {
+        "gif"
+    } else if lower.contains("jpeg") || lower.contains("jpg") || lower.contains("jfif") {
+        "jpg"
+    } else if lower.contains("webp") {
+        "webp"
+    } else if lower.contains("bmp") {
+        "bmp"
+    } else {
+        "png"
+    };
+    let trimmed = payload.trim();
+    let bytes = if trimmed.contains('\r') || trimmed.contains('\n') {
+        let cleaned = trimmed.replace('\r', "").replace('\n', "");
+        general_purpose::STANDARD.decode(cleaned.trim()).ok()?
+    } else {
+        general_purpose::STANDARD.decode(trimmed).ok()?
+    };
+    Some((bytes, ext.to_string()))
+}
+
+// 从已解码图像构建缩略图 data URL，优先 lossless WebP，失败时回退 Fast+Sub PNG
+pub fn build_image_thumbnail_from_dynamic(img: &image::DynamicImage, max_dim: u32) -> Option<String> {
     use std::io::Cursor;
     use image::ImageEncoder;
 
-    let img = if source.starts_with("data:") {
-        let payload = source.splitn(2, ',').nth(1)?.trim();
-        let bytes = general_purpose::STANDARD.decode(payload).ok()?;
-        image::load_from_memory(&bytes).ok()?
+    let thumb_owned;
+    let thumb_ref = if img.width() <= max_dim && img.height() <= max_dim {
+        img
     } else {
-        image::open(source).ok()?
+        thumb_owned = img.thumbnail(max_dim, max_dim);
+        &thumb_owned
     };
+    let rgba = thumb_ref.to_rgba8();
 
-    let thumb = img.thumbnail(max_dim, max_dim);
-    let rgba = thumb.to_rgba8();
     let mut out: Vec<u8> = Vec::new();
+    let cursor = Cursor::new(&mut out);
+    let webp_encoder = image::codecs::webp::WebPEncoder::new_lossless(cursor);
+    if webp_encoder
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .is_ok()
+    {
+        return Some(format!(
+            "data:image/webp;base64,{}",
+            general_purpose::STANDARD.encode(&out)
+        ));
+    }
+
+    out.clear();
     let mut cursor = Cursor::new(&mut out);
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
         &mut cursor,
         image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::NoFilter,
+        image::codecs::png::FilterType::Sub,
     );
     encoder
         .write_image(
@@ -431,36 +469,28 @@ pub fn build_image_thumbnail_data_url(source: &str, max_dim: u32) -> Option<Stri
     ))
 }
 
-/// Build a WebP preview data URL from an image `data:` URL (or a local file
-/// path), capped to `max_dim` px on the longest edge.
-///
-/// Used by the hover preview: shipping a multi-MB base64 screenshot over IPC
-/// (and decoding the full-size image in the preview webview) is what made the
-/// compact preview feel slow. Lossless WebP ≈ PNG size, but Chromium decodes
-/// it much faster. Returns None when the image cannot be decoded (e.g. SVG)
-/// or is already within `max_dim` — callers then keep the original content;
-/// note `thumbnail()` upscales, so the size check must be explicit.
-pub fn build_image_preview_data_url(source: &str, max_dim: u32) -> Option<String> {
+// 从原始图片字节解码并生成缩略图 data URL
+pub fn build_image_thumbnail_from_bytes(bytes: &[u8], max_dim: u32) -> Option<String> {
+    let img = image::load_from_memory(bytes).ok()?;
+    build_image_thumbnail_from_dynamic(&img, max_dim)
+}
+
+// 从 data: URL 或本地文件路径构建缩略图 data URL
+pub fn build_image_thumbnail_data_url(source: &str, max_dim: u32) -> Option<String> {
+    let img = if source.starts_with("data:") {
+        let (bytes, _) = decode_data_url_bytes(source)?;
+        image::load_from_memory(&bytes).ok()?
+    } else {
+        image::open(source).ok()?
+    };
+    build_image_thumbnail_from_dynamic(&img, max_dim)
+}
+
+// 基于已解码图像生成悬停预览 data URL，已在 max_dim 以内返回 None
+pub fn build_image_preview_from_dynamic(img: &image::DynamicImage, max_dim: u32) -> Option<String> {
     use image::ImageEncoder;
     use std::io::Cursor;
 
-    let img = if source.starts_with("data:") {
-        let payload = source.splitn(2, ',').nth(1)?.trim();
-        let bytes = general_purpose::STANDARD.decode(payload).ok()?;
-        image::load_from_memory(&bytes).ok()?
-    } else {
-        // Header-only dimension check: a small local file doesn't need a full
-        // decode just to learn it fits the target box.
-        if let Ok((w, h)) = image::image_dimensions(source) {
-            if w <= max_dim && h <= max_dim {
-                return None;
-            }
-        }
-        image::open(source).ok()?
-    };
-
-    // Explicit guard: `thumbnail()` scales UP to fit the target box, which
-    // would turn a small icon into a huge blurry preview.
     if img.width() <= max_dim && img.height() <= max_dim {
         return None;
     }
@@ -482,6 +512,24 @@ pub fn build_image_preview_data_url(source: &str, max_dim: u32) -> Option<String
         "data:image/webp;base64,{}",
         general_purpose::STANDARD.encode(&out)
     ))
+}
+
+// 构建悬停预览 WebP data URL，SVG 或小于阈值时返回 None
+pub fn build_image_preview_data_url(source: &str, max_dim: u32) -> Option<String> {
+    let img = if source.starts_with("data:") {
+        let (bytes, _) = decode_data_url_bytes(source)?;
+        image::load_from_memory(&bytes).ok()?
+    } else {
+        // 仅读文件头判断尺寸避免小图无谓全解码
+        if let Ok((w, h)) = image::image_dimensions(source) {
+            if w <= max_dim && h <= max_dim {
+                return None;
+            }
+        }
+        image::open(source).ok()?
+    };
+
+    build_image_preview_from_dynamic(&img, max_dim)
 }
 
 pub fn attach_rich_image_fallback(html: &str, payload: &str) -> String {
@@ -527,29 +575,6 @@ pub fn externalize_rich_image_fallback(html: &str, data_dir: &std::path::Path) -
     }
 
     html.to_string()
-}
-
-pub fn truncate_entry_for_ui(mut entry: ClipboardEntry) -> ClipboardEntry {
-    if (entry.content_type == "text"
-        || entry.content_type == "code"
-        || entry.content_type == "url"
-        || entry.content_type == "rich_text")
-        && entry.content.chars().count() > 2000
-    {
-        entry.content = format!(
-            "{}... [Truncated for speed]",
-            entry.content.chars().take(2000).collect::<String>()
-        );
-    }
-
-    // Also truncate HTML content up to a certain point for UI preview
-    if let Some(ref html) = entry.html_content {
-        if html.chars().count() > HTML_PREVIEW_MAX_CHARS {
-            entry.html_content = truncate_html_for_preview(html);
-        }
-    }
-
-    entry
 }
 
 pub fn truncate_html_for_preview(html: &str) -> Option<String> {

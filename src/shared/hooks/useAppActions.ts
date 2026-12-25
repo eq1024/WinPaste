@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ConfirmOption } from "../types";
 import { useSettingsStore } from "../store/settingsStore";
+import { clearRecentThumbs } from "../lib/thumbnailCache";
 interface UseAppActionsProps {
   t: (key: string) => string;
   openConfirm: (opts: {
@@ -38,6 +39,7 @@ export const useAppActions = ({
             pushToast(removed > 0 ? t('invalid_cleared') : t('no_invalid_entries'));
           } else {
             await invoke("clear_clipboard_history");
+            clearRecentThumbs();
             await fetchHistory(true);
             pushToast(t('history_cleared'));
           }
