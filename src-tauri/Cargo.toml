@@ -38,14 +38,12 @@ tauri-plugin-dialog = "2.6"
 tauri-plugin-global-shortcut = "2.3.1"
 window-vibrancy = "0.7.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "0.26"
 rayon = "1.10"
 
 regex = "1.12.2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 tokio-util = { version = "0.7.18", features = ["io"] }
-futures = "0.3.31"
 uuid = { version = "1.19.0", features = ["v4"] }
 mime_guess = "2.0.5"
 urlencoding = "2.1.3"

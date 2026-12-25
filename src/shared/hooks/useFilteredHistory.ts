@@ -26,16 +26,15 @@ interface UseFilteredHistoryOptions {
 // backend legitimately returned could be silently dropped here.
 const MAX_SEARCHABLE_CONTENT_LEN = 400_000;
 
-// Case-insensitive `data:` prefix check — mirrors SQLite's case-insensitive
-// `NOT LIKE 'data:%'` so a `DATA:...` payload can't be treated as searchable
-// text here while the backend already excluded it.
-const isDataUrl = (s: string): boolean => s.slice(0, 5).toLowerCase() === "data:";
+// 大小写不敏感排除 data: URL 与 attachment:// 托管附件，防止参与文本搜索
+const isNonSearchablePayload = (s: string): boolean => {
+  const lower = s.slice(0, 13).toLowerCase();
+  return lower.startsWith("data:") || lower === "attachment://";
+};
 
 const getSearchableContent = (item: ClipboardEntry): string => {
   const content = item.content;
-  // Base64 images arrive in the list with empty content (thumbnail only);
-  // their local address source (source_file_path) is what participates.
-  if (!content || isDataUrl(content)) {
+  if (!content || isNonSearchablePayload(content)) {
     return item.source_file_path ?? "";
   }
   if (content.length > MAX_SEARCHABLE_CONTENT_LEN) {

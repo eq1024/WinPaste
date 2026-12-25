@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::domain::models::ClipboardEntry;
 use crate::infrastructure::encryption;
 use crate::database::{
-    calc_text_hash, calc_image_hash, 
+    calc_image_hash, calc_image_hash_from_path, calc_text_hash, has_sensitive_tag,
+    is_attachment_uri, is_text_type, resolve_attachment_path, save_data_url_to_attachment,
     ENCRYPT_PREFIX,
-    is_text_type, has_sensitive_tag
 };
 use rusqlite::params;
 use crate::infrastructure::repository::settings_repo::SqliteSettingsRepository;
@@ -83,7 +83,8 @@ type SearchRawRow = (
 
 /// Column list shared by every search query shape (LIKE / FTS / sensitive
 /// scan). Order must match `map_search_row`.
-const SEARCH_SELECT_COLS: &str = "ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.source_file_path";
+// 搜索查询中跳过非 SVG 的 data: 大图和已有缩略图的 attachment:// 原图路径读取
+const SEARCH_SELECT_COLS: &str = "ch.id, ch.content_type, CASE WHEN ch.content_type = 'image' AND ch.content LIKE 'data:%' AND ch.content NOT LIKE 'data:image/svg%' THEN '' WHEN ch.content_type = 'image' AND ch.content LIKE 'attachment://%' AND ch.preview LIKE 'data:%' THEN '' ELSE ch.content END, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.source_file_path";
 
 /// Run a search query and collect raw rows. The caller holds the connection
 /// lock; keep this strictly to SQL I/O (no decryption) so the lock is held
@@ -386,11 +387,18 @@ impl SqliteClipboardRepository {
         html_raw: Option<&str>,
         is_external: bool,
         attachments_dir: &std::path::Path,
-    ) -> Vec<PathBuf> {
+        data_dir: &std::path::Path,
+    ) -> (Option<String>, Vec<PathBuf>) {
         let mut paths = HashSet::new();
+        let mut managed_uri: Option<String> = None;
 
-        if is_external {
-            let content_path = PathBuf::from(self.maybe_decrypt_text(content_raw));
+        let decrypted_content = self.maybe_decrypt_text(content_raw);
+        if is_attachment_uri(&decrypted_content) {
+            if resolve_attachment_path(&decrypted_content, data_dir).is_some() {
+                managed_uri = Some(decrypted_content);
+            }
+        } else if is_external {
+            let content_path = PathBuf::from(decrypted_content);
             if content_path.starts_with(attachments_dir) {
                 paths.insert(content_path);
             }
@@ -407,52 +415,242 @@ impl SqliteClipboardRepository {
             }
         }
 
-        paths.into_iter().collect()
+        (managed_uri, paths.into_iter().collect())
     }
 
-    pub fn save_with_conn(&self, conn: &Connection, entry: &ClipboardEntry, _data_dir: Option<&std::path::Path>) -> Result<i64, String> {
+    // 仅在剩余历史记录不再引用该附件 URI 时返回对应物理文件路径
+    fn is_attachment_uri_referenced(&self, conn: &Connection, uri: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM clipboard_history WHERE content = ?1 LIMIT 1",
+            params![uri],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    // 在事务内批量删除未置顶且无标签记录并计算无引用的孤立附件路径
+    pub fn clear_and_collect_orphans(&self, data_dir: Option<&std::path::Path>) -> Result<Vec<PathBuf>, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        let mut candidate_uris = HashSet::new();
+        let mut candidate_files = HashSet::new();
+
+        if let Some(dir) = data_dir {
+            let attachments_dir = dir.join("attachments");
+            let mut stmt = tx
+                .prepare(
+                    "SELECT content, html_content, is_external FROM clipboard_history \
+                     WHERE is_pinned = 0 \
+                       AND NOT EXISTS (SELECT 1 FROM entry_tags WHERE entry_id = clipboard_history.id) \
+                       AND (content LIKE 'attachment://%' OR content LIKE ?1 OR is_external = 1 OR html_content IS NOT NULL)",
+                )
+                .map_err(|e| e.to_string())?;
+            let enc_like = format!("{}%", ENCRYPT_PREFIX);
+            let rows = stmt
+                .query_map(params![enc_like], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1).ok().flatten(),
+                        row.get::<_, i32>(2)? == 1,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                let (uri, files) = self.collect_attachment_paths_for_cleanup(
+                    &row.0,
+                    row.1.as_deref(),
+                    row.2,
+                    &attachments_dir,
+                    dir,
+                );
+                if let Some(u) = uri {
+                    candidate_uris.insert(u);
+                }
+                for f in files {
+                    candidate_files.insert(f);
+                }
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM clipboard_history \
+             WHERE is_pinned = 0 \
+               AND NOT EXISTS (SELECT 1 FROM entry_tags WHERE entry_id = clipboard_history.id)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut orphan_paths = Vec::new();
+        if let Some(dir) = data_dir {
+            if !candidate_uris.is_empty() || !candidate_files.is_empty() {
+                let attachments_dir = dir.join("attachments");
+                let mut active_uris = HashSet::new();
+                let mut active_files = HashSet::new();
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT content, html_content, is_external FROM clipboard_history \
+                         WHERE content LIKE 'attachment://%' OR content LIKE ?1 OR is_external = 1 OR html_content IS NOT NULL",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let enc_like = format!("{}%", ENCRYPT_PREFIX);
+                let rows = stmt
+                    .query_map(params![enc_like], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1).ok().flatten(),
+                            row.get::<_, i32>(2)? == 1,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    let (uri, files) = self.collect_attachment_paths_for_cleanup(
+                        &row.0,
+                        row.1.as_deref(),
+                        row.2,
+                        &attachments_dir,
+                        dir,
+                    );
+                    if let Some(u) = uri {
+                        active_uris.insert(u);
+                    }
+                    for f in files {
+                        active_files.insert(f);
+                    }
+                }
+
+                for uri in candidate_uris {
+                    if !active_uris.contains(&uri) {
+                        if let Some(path) = resolve_attachment_path(&uri, dir) {
+                            orphan_paths.push(path);
+                        }
+                    }
+                }
+                for f in candidate_files {
+                    if !active_files.contains(&f) {
+                        orphan_paths.push(f);
+                    }
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(orphan_paths)
+    }
+
+    pub fn update_entry_preview_if_empty(&self, id: i64, preview: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let (current_preview, tags_json): (String, String) = conn
+            .query_row(
+                "SELECT preview, tags FROM clipboard_history WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let plain_current = self.maybe_decrypt_text(&current_preview);
+        if plain_current.starts_with("data:") {
+            return Ok(());
+        }
+
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let next_preview = if has_sensitive_tag(&tags) {
+            self.maybe_encrypt_text(preview)
+        } else {
+            preview.to_string()
+        };
+        conn.execute(
+            "UPDATE clipboard_history SET preview = ?1 WHERE id = ?2",
+            params![next_preview, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_with_conn(
+        &self,
+        conn: &Connection,
+        entry: &ClipboardEntry,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<i64, String> {
+        self.save_with_conn_and_hash(conn, entry, data_dir, None)
+    }
+
+    pub fn save_with_conn_and_hash(
+        &self,
+        conn: &Connection,
+        entry: &ClipboardEntry,
+        data_dir: Option<&std::path::Path>,
+        precomputed_hash: Option<i64>,
+    ) -> Result<i64, String> {
         // Encrypt only when explicitly marked as sensitive
         let should_encrypt = has_sensitive_tag(&entry.tags);
 
-        let final_content = entry.content.clone();
-        let final_is_external = entry.is_external;
+        let mut final_content = entry.content.clone();
+        let mut final_is_external = entry.is_external;
+        let mut final_preview = entry.preview.clone();
+        let mut calculated_hash = precomputed_hash.unwrap_or(0);
 
-        // Clipboard bitmap / embedded images (screenshots, GIFs, small local
-        // image files) are stored in the database as data URLs. Only images
-        // that already arrived as file paths keep their external-file mode.
-
-        let calculated_hash = if entry.content_type == "image" {
-            if entry.content.starts_with("data:") {
-                calc_image_hash(&entry.content).unwrap_or(0)
-            } else {
-                if let Ok(img) = image::open(&entry.content) {
-                     let thumb = img.resize_exact(32, 32, image::imageops::FilterType::Nearest);
-                     use std::collections::hash_map::DefaultHasher;
-                     use std::hash::{Hash, Hasher};
-                     let mut hasher = DefaultHasher::new();
-                     thumb.as_bytes().hash(&mut hasher);
-                     hasher.finish() as i64
-                } else {
-                    0
+        // 对仍为 data:image/ 且非 SVG 的图片在提供 data_dir 时自动落盘为 attachment://
+        if entry.content_type == "image"
+            && final_content.starts_with("data:image/")
+            && !final_content.starts_with("data:image/svg")
+        {
+            if let Some(dir) = data_dir {
+                if calculated_hash == 0 || !final_preview.starts_with("data:") {
+                    if let Some((bytes, _)) = crate::services::clipboard::decode_data_url_bytes(&final_content) {
+                        if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                            if calculated_hash == 0 {
+                                calculated_hash = crate::database::calc_image_hash_from_dynamic(&dyn_img);
+                            }
+                            if !final_preview.starts_with("data:") {
+                                if let Some(thumb) = crate::services::clipboard::build_image_thumbnail_from_dynamic(&dyn_img, 160) {
+                                    final_preview = thumb;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(uri) = save_data_url_to_attachment(&final_content, dir) {
+                    final_content = uri;
+                    final_is_external = false;
                 }
             }
-        } else {
+        }
+
+        if calculated_hash == 0 {
+            calculated_hash = if entry.content_type == "image" {
+                if is_attachment_uri(&final_content) {
+                    if let Some(dir) = data_dir {
+                        resolve_attachment_path(&final_content, dir)
+                            .and_then(|p| calc_image_hash_from_path(&p))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else if final_content.starts_with("data:") {
+                    calc_image_hash(&final_content).unwrap_or(0)
+                } else {
+                    calc_image_hash_from_path(std::path::Path::new(&final_content)).unwrap_or(0)
+                }
+            } else {
                 calc_text_hash(&final_content) as i64
-        };
+            };
+        }
 
         // Re-adding an item should clear an older delete tombstone for the same fingerprint.
         let _ = self.clear_tombstone_with_conn(conn, &entry.content_type, calculated_hash);
 
         let (content, preview, content_hash, html_content) = if should_encrypt {
             let encrypted_content = self.maybe_encrypt_text(&final_content);
-            let encrypted_preview = self.maybe_encrypt_text(&entry.preview);
+            let encrypted_preview = self.maybe_encrypt_text(&final_preview);
             let encrypted_html = entry
                 .html_content
                 .as_ref()
                 .map(|html| self.maybe_encrypt_text(html));
             (encrypted_content, encrypted_preview, calculated_hash, encrypted_html)
         } else {
-            (final_content, entry.preview.clone(), calculated_hash, entry.html_content.clone())
+            (final_content, final_preview, calculated_hash, entry.html_content.clone())
         };
 
         let mut seen: HashSet<String> = HashSet::new();
@@ -531,35 +729,51 @@ impl SqliteClipboardRepository {
     }
 
     pub fn delete_with_conn(&self, conn: &Connection, id: i64, data_dir: Option<&std::path::Path>) -> Result<(), String> {
+        let orphans = self.delete_collect_orphans_with_conn(conn, id, data_dir)?;
+        for path in orphans {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        Ok(())
+    }
+
+    // 删除单条记录并返回无引用可删除的附件文件路径列表
+    pub fn delete_collect_orphans_with_conn(
+        &self,
+        conn: &Connection,
+        id: i64,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<Vec<PathBuf>, String> {
         let mut tombstone: Option<(String, i64)> = None;
-        // Check for external files to delete
+        let mut managed_uri: Option<String> = None;
+        let mut extra_files: Vec<PathBuf> = Vec::new();
+
         if let Some(dir) = data_dir {
-             let attachments_dir = dir.join("attachments");
-             let mut stmt = conn
-                 .prepare("SELECT content, html_content, is_external, content_type, content_hash FROM clipboard_history WHERE id = ?")
-                 .map_err(|e| e.to_string())?;
-             
-             if let Ok(entry) = stmt.query_row([id], |row| {
-                 let content_raw: String = row.get(0)?;
-                 let html_raw: Option<String> = row.get(1).ok();
-                 let is_ext: i32 = row.get(2)?;
-                 let content_type: String = row.get(3)?;
-                 let content_hash: i64 = row.get(4)?;
-                 Ok((content_raw, html_raw, is_ext == 1, content_type, content_hash))
-             }) {
-                 let files_to_remove = self.collect_attachment_paths_for_cleanup(
-                     &entry.0,
-                     entry.1.as_deref(),
-                     entry.2,
-                     &attachments_dir,
-                 );
-                 for path in files_to_remove {
-                     if path.exists() {
-                         let _ = std::fs::remove_file(path);
-                     }
-                 }
-                 tombstone = Some((entry.3, entry.4));
-             }
+            let attachments_dir = dir.join("attachments");
+            let mut stmt = conn
+                .prepare("SELECT content, html_content, is_external, content_type, content_hash FROM clipboard_history WHERE id = ?")
+                .map_err(|e| e.to_string())?;
+
+            if let Ok(entry) = stmt.query_row([id], |row| {
+                let content_raw: String = row.get(0)?;
+                let html_raw: Option<String> = row.get(1).ok();
+                let is_ext: i32 = row.get(2)?;
+                let content_type: String = row.get(3)?;
+                let content_hash: i64 = row.get(4)?;
+                Ok((content_raw, html_raw, is_ext == 1, content_type, content_hash))
+            }) {
+                let (uri, files) = self.collect_attachment_paths_for_cleanup(
+                    &entry.0,
+                    entry.1.as_deref(),
+                    entry.2,
+                    &attachments_dir,
+                    dir,
+                );
+                managed_uri = uri;
+                extra_files = files;
+                tombstone = Some((entry.3, entry.4));
+            }
         } else {
             let mut stmt = conn
                 .prepare("SELECT content_type, content_hash FROM clipboard_history WHERE id = ?")
@@ -579,7 +793,16 @@ impl SqliteClipboardRepository {
 
         conn.execute("DELETE FROM clipboard_history WHERE id = ?", [id]).map_err(|e| e.to_string())?;
         let _ = conn.execute("DELETE FROM entry_tags WHERE entry_id = ?", params![id]);
-        Ok(())
+
+        let mut orphans = extra_files;
+        if let (Some(dir), Some(uri)) = (data_dir, managed_uri) {
+            if !self.is_attachment_uri_referenced(conn, &uri) {
+                if let Some(path) = resolve_attachment_path(&uri, dir) {
+                    orphans.push(path);
+                }
+            }
+        }
+        Ok(orphans)
     }
 
     pub fn delete_metadata_with_conn(&self, conn: &Connection, id: i64) -> Result<(), String> {
@@ -589,67 +812,113 @@ impl SqliteClipboardRepository {
     }
 
     pub fn find_by_content_with_conn(&self, conn: &Connection, content: &str, content_type: Option<&str>) -> Result<Option<i64>, String> {
+        self.find_by_content_with_hash_with_conn(conn, content, content_type, None)
+    }
+
+    // 仅走 content_type + content_hash 索引查候选行并在 Rust 侧精确校验防碰撞
+    pub fn find_by_content_with_hash_with_conn(
+        &self,
+        conn: &Connection,
+        content: &str,
+        content_type: Option<&str>,
+        precomputed_hash: Option<i64>,
+    ) -> Result<Option<i64>, String> {
         if content_type == Some("image") {
-            if let Some(hash) = calc_image_hash(content) {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM clipboard_history \
-                     WHERE (content_type = 'image' AND content_hash = ?) OR content = ?",
-                ).map_err(|e| e.to_string())?;
-                let mut rows = stmt.query(params![hash, content]).map_err(|e| e.to_string())?;
-                if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                    return Ok(Some(row.get(0).map_err(|e| e.to_string())?));
+            let hash = precomputed_hash.or_else(|| {
+                if content.starts_with("data:") {
+                    calc_image_hash(content)
+                } else if !content.is_empty() && !is_attachment_uri(content) {
+                    calc_image_hash_from_path(std::path::Path::new(content))
+                } else {
+                    None
                 }
+            });
+            let Some(h) = hash.filter(|v| *v != 0) else {
                 return Ok(None);
+            };
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM clipboard_history \
+                     WHERE content_type = 'image' AND content_hash = ? \
+                     ORDER BY timestamp DESC LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params![h]).map_err(|e| e.to_string())?;
+            if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                return Ok(Some(row.get(0).map_err(|e| e.to_string())?));
             }
+            return Ok(None);
         }
 
         let hash = calc_text_hash(content) as i64;
-        
+        let normalized_target = content.trim().replace("\r\n", "\n");
+
+        let check_candidates = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<i64>, String> {
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let id: i64 = row.get(0).map_err(|e| e.to_string())?;
+                let existing_raw: String = row.get(1).map_err(|e| e.to_string())?;
+                let existing = self.maybe_decrypt_text(&existing_raw);
+                if existing == content || existing.trim().replace("\r\n", "\n") == normalized_target {
+                    return Ok(Some(id));
+                }
+            }
+            Ok(None)
+        };
+
         if let Some(ct) = content_type {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM clipboard_history \
-                 WHERE (content_type = ? AND content_hash = ?) OR (content_type = ? AND content = ?)",
-            ).map_err(|e| e.to_string())?;
-            let mut rows = stmt.query(params![ct, hash, ct, content]).map_err(|e| e.to_string())?;
-            if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                Ok(Some(row.get(0).map_err(|e| e.to_string())?))
-            } else {
-                Ok(None)
-            }
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, content FROM clipboard_history \
+                     WHERE content_type = ? AND content_hash = ? \
+                     ORDER BY timestamp DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params![ct, hash]).map_err(|e| e.to_string())?;
+            check_candidates(&mut rows)
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM clipboard_history \
-                 WHERE ((content_type IN ('text', 'rich_text', 'code', 'url')) AND content_hash = ?) OR content = ?",
-            ).map_err(|e| e.to_string())?;
-            let mut rows = stmt.query(params![hash, content]).map_err(|e| e.to_string())?;
-            if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                Ok(Some(row.get(0).map_err(|e| e.to_string())?))
-            } else {
-                Ok(None)
-            }
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, content FROM clipboard_history \
+                     WHERE content_type IN ('text', 'rich_text', 'code', 'url') AND content_hash = ? \
+                     ORDER BY timestamp DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params![hash]).map_err(|e| e.to_string())?;
+            check_candidates(&mut rows)
         }
     }
 
     pub fn enforce_limit_with_conn(&self, conn: &Connection, data_dir: Option<&std::path::Path>) -> Result<Vec<i64>, String> {
-        // Check if storage limit is enabled
-        if let Ok(Some(limit_enabled_str)) = SqliteSettingsRepository::get_raw(conn, "app.persistent_limit_enabled") {
-            if limit_enabled_str == "false" {
-                return Ok(Vec::new());
+        let (deleted_ids, orphans) = self.enforce_limit_collect_orphans_with_conn(conn, data_dir)?;
+        for path in orphans {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
             }
         }
-        
-        // Get the storage limit
+        Ok(deleted_ids)
+    }
+
+    // 使用 SAVEPOINT 批量删除超限条目并返回可异步删除的孤立附件路径
+    pub fn enforce_limit_collect_orphans_with_conn(
+        &self,
+        conn: &Connection,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<(Vec<i64>, Vec<PathBuf>), String> {
+        if let Ok(Some(limit_enabled_str)) = SqliteSettingsRepository::get_raw(conn, "app.persistent_limit_enabled") {
+            if limit_enabled_str == "false" {
+                return Ok((Vec::new(), Vec::new()));
+            }
+        }
+
         if let Ok(Some(limit_str)) = SqliteSettingsRepository::get_raw(conn, "app.persistent_limit") {
             if let Ok(limit) = limit_str.parse::<i32>() {
-                // Count non-pinned entries that have no tags
                 let count: i32 = conn.query_row(
                     "SELECT COUNT(*) FROM clipboard_history WHERE is_pinned = 0 AND (tags = '[]' OR tags IS NULL)",
                     [],
                     |row| row.get(0)
                 ).map_err(|e| e.to_string())?;
-                
+
                 if count > limit {
-                    // First, get the IDs that will be deleted
                     let to_delete = count - limit;
                     let deleted_ids: Vec<i64> = {
                         let mut stmt = conn.prepare(
@@ -658,20 +927,25 @@ impl SqliteClipboardRepository {
                              ORDER BY timestamp ASC 
                              LIMIT ?"
                         ).map_err(|e| e.to_string())?;
-                        
+
                         let rows = stmt.query_map([to_delete], |row| row.get(0)).map_err(|e| e.to_string())?;
                         rows.filter_map(|r| r.ok()).collect()
                     };
-                    // Actually delete records (and files if needed)
+
+                    let mut orphan_paths = Vec::new();
+                    let _ = conn.execute_batch("SAVEPOINT enforce_limit_sp;");
                     for id in &deleted_ids {
-                        let _ = self.delete_with_conn(conn, *id, data_dir);
+                        if let Ok(mut paths) = self.delete_collect_orphans_with_conn(conn, *id, data_dir) {
+                            orphan_paths.append(&mut paths);
+                        }
                     }
-                    return Ok(deleted_ids);
+                    let _ = conn.execute_batch("RELEASE SAVEPOINT enforce_limit_sp;");
+                    return Ok((deleted_ids, orphan_paths));
                 }
             }
         }
-        
-        Ok(Vec::new())
+
+        Ok((Vec::new(), Vec::new()))
     }
     pub fn toggle_pin_with_conn(&self, conn: &Connection, id: i64, is_pinned: bool) -> Result<(), String> {
         if is_pinned {
@@ -855,6 +1129,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
 
     fn get_history(&self, limit: i32, offset: i32, content_type: Option<&str>) -> Result<Vec<ClipboardEntry>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let enc_prefix_like = format!("{}%", ENCRYPT_PREFIX);
         let map_row = |row: &rusqlite::Row| {
             let tags_str: String = row.get(8).unwrap_or_else(|_| "[]".to_string());
             let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
@@ -862,9 +1137,26 @@ impl ClipboardRepository for SqliteClipboardRepository {
             let content_raw: String = row.get(2)?;
             let html_raw: Option<String> = row.get(3).ok();
             let preview_raw: String = row.get(6)?;
+            let is_ext = row.get::<_, i32>(10)? == 1;
+            let content_enc: i32 = row.get(14).unwrap_or(0);
+            let preview_enc: i32 = row.get(15).unwrap_or(0);
+            let html_present: i32 = row.get(16).unwrap_or(0);
+            let html_enc: i32 = row.get(17).unwrap_or(0);
+
             let content = self.maybe_decrypt_text(&content_raw);
             let preview = self.maybe_decrypt_text(&preview_raw);
-            let html_content = html_raw.as_ref().map(|v| self.maybe_decrypt_text(v));
+            let html_content = html_raw.map(|v| self.maybe_decrypt_text(&v));
+            let file_preview_exists = if is_ext && !content.is_empty() {
+                let first_file = content.lines().next().unwrap_or(&content);
+                let clean_path = if first_file.starts_with("file://") {
+                    first_file.strip_prefix("file://").unwrap_or(first_file)
+                } else {
+                    first_file
+                };
+                std::path::Path::new(clean_path).exists()
+            } else {
+                true
+            };
 
             Ok((
                 ClipboardEntry {
@@ -878,77 +1170,70 @@ impl ClipboardRepository for SqliteClipboardRepository {
                     is_pinned: row.get::<_, i32>(7)? == 1,
                     tags,
                     use_count: row.get(9).unwrap_or(0),
-                    is_external: row.get::<_, i32>(10)? == 1,
+                    is_external: is_ext,
                     pinned_order: row.get(11).unwrap_or(0),
                     source_app_path: row.get(12).unwrap_or(None),
                     source_file_path: row.get(13).unwrap_or(None),
-                    file_preview_exists: {
-                        let is_ext = row.get::<_, i32>(10)? == 1;
-                        if is_ext {
-                            let c: String = self.maybe_decrypt_text(&row.get::<_, String>(2)?);
-                            let first_file = c.lines().next().unwrap_or(&c);
-                            let clean_path = if first_file.starts_with("file://") {
-                                first_file.strip_prefix("file://").unwrap_or(first_file)
-                            } else {
-                                first_file
-                            };
-                            std::path::Path::new(clean_path).exists()
-                        } else {
-                            true
-                        }
-                    },
+                    file_preview_exists,
                 },
-                content_raw,
-                preview_raw,
-                html_raw,
+                content_enc == 1,
+                preview_enc == 1,
+                html_present == 1,
+                html_enc == 1,
             ))
         };
 
+        // 列表查询跳过非 SVG 的 data: 大图以及已有缩略图的 attachment:// 内容以减少 I/O 和内存
+        let select_cols = "id, content_type, \
+            CASE \
+                WHEN content_type = 'image' AND content LIKE 'data:%' AND content NOT LIKE 'data:image/svg%' THEN '' \
+                WHEN content_type = 'image' AND content LIKE 'attachment://%' AND preview LIKE 'data:%' THEN '' \
+                ELSE content \
+            END, \
+            html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path, source_file_path, \
+            CASE WHEN content LIKE ?1 THEN 1 ELSE 0 END, \
+            CASE WHEN preview LIKE ?1 THEN 1 ELSE 0 END, \
+            CASE WHEN html_content IS NOT NULL THEN 1 ELSE 0 END, \
+            CASE WHEN html_content LIKE ?1 THEN 1 ELSE 0 END";
+
         let mut mapped_rows = Vec::new();
         if let Some(ct) = content_type {
-            let mut stmt = conn.prepare(
-                "SELECT id, content_type, content, html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path, source_file_path 
-                 FROM clipboard_history 
-                 WHERE content_type = ? 
-                 ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC 
-                 LIMIT ? OFFSET ?",
-            ).map_err(|e| e.to_string())?;
+            let sql = format!(
+                "SELECT {} FROM clipboard_history \
+                 WHERE content_type = ?2 \
+                 ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC \
+                 LIMIT ?3 OFFSET ?4",
+                select_cols
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![ct, limit, offset], map_row)
+                .query_map(params![enc_prefix_like, ct, limit, offset], map_row)
                 .map_err(|e| e.to_string())?;
             for row in rows {
                 mapped_rows.push(row.map_err(|e| e.to_string())?);
             }
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, content_type, content, html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path, source_file_path 
-                 FROM clipboard_history 
-                 ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC 
-                 LIMIT ? OFFSET ?",
-            ).map_err(|e| e.to_string())?;
+            let sql = format!(
+                "SELECT {} FROM clipboard_history \
+                 ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC \
+                 LIMIT ?2 OFFSET ?3",
+                select_cols
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([limit, offset], map_row)
+                .query_map(params![enc_prefix_like, limit, offset], map_row)
                 .map_err(|e| e.to_string())?;
             for row in rows {
                 mapped_rows.push(row.map_err(|e| e.to_string())?);
             }
         }
 
-        let mut history = Vec::new();
-        for (entry, content_raw, preview_raw, html_raw) in mapped_rows {
+        let mut history = Vec::with_capacity(mapped_rows.len());
+        for (entry, content_encrypted, preview_encrypted, html_present, html_encrypted) in mapped_rows {
             #[cfg(not(feature = "portable"))]
             {
                 let is_sensitive = has_sensitive_tag(&entry.tags);
-                let content_encrypted = content_raw.starts_with(ENCRYPT_PREFIX);
-                let preview_encrypted = preview_raw.starts_with(ENCRYPT_PREFIX);
-                let html_encrypted = html_raw
-                    .as_ref()
-                    .map(|h| h.starts_with(ENCRYPT_PREFIX))
-                    .unwrap_or(false);
-                let html_needs_encrypt = html_raw
-                    .as_ref()
-                    .map(|h| !h.starts_with(ENCRYPT_PREFIX))
-                    .unwrap_or(false);
+                let html_needs_encrypt = html_present && !html_encrypted;
 
                 if is_sensitive && (!content_encrypted || !preview_encrypted || html_needs_encrypt) {
                     let _ = self.encrypt_entry_with_conn(&conn, entry.id);
@@ -956,6 +1241,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
                     let _ = self.decrypt_entry_with_conn(&conn, entry.id);
                 }
             }
+            let _ = (content_encrypted, preview_encrypted, html_present, html_encrypted);
 
             history.push(entry);
         }
@@ -979,7 +1265,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
                 "SELECT DISTINCT {cols}
                  FROM clipboard_history ch
                  LEFT JOIN entry_tags et ON ch.id = et.entry_id
-                 WHERE (ch.content NOT LIKE 'data:%' AND substr(ch.content, 1, 100000) LIKE '%' || ?1 || '%')
+                 WHERE (ch.content NOT LIKE 'data:%' AND ch.content NOT LIKE 'attachment://%' AND substr(ch.content, 1, 100000) LIKE '%' || ?1 || '%')
                     OR ch.source_file_path LIKE '%' || ?1 || '%'
                     OR ch.source_app LIKE '%' || ?1 || '%'
                     OR et.tag LIKE '%' || ?1 || '%'
@@ -1046,7 +1332,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
                        AND se.tag COLLATE NOCASE IN {tags}
                  )
                    AND (
-                     (ch.content NOT LIKE 'data:%' AND substr(ch.content, 1, 100000) LIKE '%' || ?1 || '%')
+                     (ch.content NOT LIKE 'data:%' AND ch.content NOT LIKE 'attachment://%' AND substr(ch.content, 1, 100000) LIKE '%' || ?1 || '%')
                      OR ch.source_file_path LIKE '%' || ?1 || '%'
                      OR ch.source_app LIKE '%' || ?1 || '%'
                      OR et.tag LIKE '%' || ?1 || '%'
@@ -1188,19 +1474,13 @@ impl ClipboardRepository for SqliteClipboardRepository {
         self.delete_with_conn(&conn, id, data_dir)
     }
 
-    fn clear(&self, _data_dir: Option<&std::path::Path>) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-
-        // Delete all unpinned items without tags.
-        conn.execute(
-            "DELETE FROM clipboard_history 
-             WHERE is_pinned = 0 
-               AND NOT EXISTS (SELECT 1 FROM entry_tags WHERE entry_id = clipboard_history.id)",
-            [],
-        ).map_err(|e| e.to_string())?;
-
-        // VACUUM to reclaim space
-        let _ = conn.execute_batch("VACUUM;");
+    fn clear(&self, data_dir: Option<&std::path::Path>) -> Result<(), String> {
+        let orphans = self.clear_and_collect_orphans(data_dir)?;
+        for path in orphans {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         Ok(())
     }
 

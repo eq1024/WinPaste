@@ -198,6 +198,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         let mut cached_text: Option<Option<String>> = None;
         let mut cached_image: Option<Option<crate::infrastructure::windows_api::win_clipboard::ImageData>> = None;
         let mut cached_html: Option<Option<Vec<u8>>> = None;
+        let mut cached_image_hash: Option<u64> = None;
 
         // 3. Content-based deduplication with time window (for Chrome address bar, etc.)
         // Some apps trigger multiple clipboard updates with different sequence numbers
@@ -217,9 +218,13 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                 text.hash(&mut hasher);
             }
 
-            // Also consider image hash if present
+            // Also consider image hash if present and cache it to avoid hashing multi-MB pixels twice
             if let Some(image) = read_clipboard_image_once(&mut cached_image) {
-                image.bytes.hash(&mut hasher);
+                let mut img_hasher = std::collections::hash_map::DefaultHasher::new();
+                image.bytes.hash(&mut img_hasher);
+                let img_hash = img_hasher.finish();
+                cached_image_hash = Some(img_hash);
+                img_hash.hash(&mut hasher);
             }
 
             // 富文本捕获开启时，把 HTML 也纳入哈希：
@@ -372,8 +377,24 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                                 crate::LAST_APP_SET_HASH.store(0, Ordering::SeqCst);
                                 crate::LAST_APP_SET_HASH_ALT.store(0, Ordering::SeqCst);
                             } else {
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(gif_data);
-                                process_new_entry(&app, ClipboardData::Image { data_url: format!("data:image/gif;base64,{}", b64) }, None, Some(source_snapshot.clone()));
+                                let (precomputed_hash, precomputed_preview) = match image::load_from_memory(&gif_data) {
+                                    Ok(img) => (
+                                        Some(crate::database::calc_image_hash_from_dynamic(&img)),
+                                        build_image_thumbnail_from_dynamic(&img, 160),
+                                    ),
+                                    Err(_) => (None, None),
+                                };
+                                process_new_entry(
+                                    &app,
+                                    ClipboardData::Image {
+                                        data_url: String::new(),
+                                        raw_bytes: Some((gif_data, "gif".to_string())),
+                                        precomputed_hash,
+                                        precomputed_preview,
+                                    },
+                                    None,
+                                    Some(source_snapshot.clone()),
+                                );
                                 monitor_state.last_text = String::new();
                             }
                             monitor_state.last_image_hash = hash;
@@ -381,11 +402,74 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                     }
 
                     if !handled {
-                        if let Some(image) = read_clipboard_image_once(&mut cached_image) {
-                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        // 优先复用剪贴板现成的 PNG 原始字节以减少高分屏截图重编码开销
+                        let mut raw_png_opt = None;
+                        for name in ["PNG", "image/png"] {
+                            if let Some(data) = crate::infrastructure::windows_api::win_clipboard::get_clipboard_raw_format(name) {
+                                if matches!(image::guess_format(&data), Ok(image::ImageFormat::Png)) {
+                                    raw_png_opt = Some(data);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(png_data) = raw_png_opt {
                             use std::hash::{Hash, Hasher};
-                            image.bytes.hash(&mut hasher);
-                            let hash = hasher.finish();
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            png_data.hash(&mut hasher);
+                            let png_hash = hasher.finish();
+                            let dib_hash = cached_image_hash.unwrap_or(0);
+
+                            let last_app_hash = crate::LAST_APP_SET_HASH.load(Ordering::SeqCst);
+                            let last_app_hash_alt = crate::LAST_APP_SET_HASH_ALT.load(Ordering::SeqCst);
+                            let last_app_time = crate::LAST_APP_SET_TIMESTAMP.load(Ordering::SeqCst);
+                            let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+
+                            let is_self_echo = (now_secs - last_app_time) < 10
+                                && ((last_app_hash != 0 && (last_app_hash == png_hash || last_app_hash_alt == png_hash))
+                                    || (dib_hash != 0 && last_app_hash_alt != 0 && last_app_hash_alt == dib_hash));
+
+                            if is_self_echo {
+                                crate::LAST_APP_SET_HASH.store(0, Ordering::SeqCst);
+                                crate::LAST_APP_SET_HASH_ALT.store(0, Ordering::SeqCst);
+                                monitor_state.last_image_hash = png_hash;
+                                handled = true;
+                            } else if png_hash != monitor_state.last_image_hash && (dib_hash == 0 || dib_hash != monitor_state.last_image_hash) {
+                                let (precomputed_hash, precomputed_preview) = match image::load_from_memory(&png_data) {
+                                    Ok(img) => (
+                                        Some(crate::database::calc_image_hash_from_dynamic(&img)),
+                                        build_image_thumbnail_from_dynamic(&img, 160),
+                                    ),
+                                    Err(_) => (None, None),
+                                };
+                                process_new_entry(
+                                    &app,
+                                    ClipboardData::Image {
+                                        data_url: String::new(),
+                                        raw_bytes: Some((png_data, "png".to_string())),
+                                        precomputed_hash,
+                                        precomputed_preview,
+                                    },
+                                    None,
+                                    Some(source_snapshot.clone()),
+                                );
+                                monitor_state.last_image_hash = if dib_hash != 0 { dib_hash } else { png_hash };
+                                handled = true;
+                            } else {
+                                monitor_state.last_image_hash = if dib_hash != 0 { dib_hash } else { png_hash };
+                                handled = true;
+                            }
+                        }
+                    }
+
+                    if !handled {
+                        if let Some(image) = read_clipboard_image_once(&mut cached_image) {
+                            let hash = cached_image_hash.unwrap_or_else(|| {
+                                use std::hash::{Hash, Hasher};
+                                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                                image.bytes.hash(&mut hasher);
+                                hasher.finish()
+                            });
 
                             if hash != monitor_state.last_image_hash {
                                 let last_app_hash = crate::LAST_APP_SET_HASH.load(Ordering::SeqCst);
@@ -400,12 +484,11 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                                     if let Some(img_buf) = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes) {
                                         let mut bytes: Vec<u8> = Vec::new();
                                         let mut cursor = std::io::Cursor::new(&mut bytes);
-                                        // Fast PNG encoding — default compression made
-                                        // large screenshots delay capture.
+                                        // 使用 Fast + Sub 兼顾编码速度和 PNG 压缩率
                                         let encoder = image::codecs::png::PngEncoder::new_with_quality(
                                             &mut cursor,
                                             image::codecs::png::CompressionType::Fast,
-                                            image::codecs::png::FilterType::NoFilter,
+                                            image::codecs::png::FilterType::Sub,
                                         );
                                         if encoder.write_image(
                                             img_buf.as_raw(),
@@ -413,8 +496,20 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                                             image.height as u32,
                                             image::ExtendedColorType::Rgba8,
                                         ).is_ok() {
-                                            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                                            process_new_entry(&app, ClipboardData::Image { data_url: format!("data:image/png;base64,{}", b64) }, None, Some(source_snapshot.clone()));
+                                            let dyn_img = image::DynamicImage::ImageRgba8(img_buf);
+                                            let precomputed_hash = Some(crate::database::calc_image_hash_from_dynamic(&dyn_img));
+                                            let precomputed_preview = build_image_thumbnail_from_dynamic(&dyn_img, 160);
+                                            process_new_entry(
+                                                &app,
+                                                ClipboardData::Image {
+                                                    data_url: String::new(),
+                                                    raw_bytes: Some((bytes, "png".to_string())),
+                                                    precomputed_hash,
+                                                    precomputed_preview,
+                                                },
+                                                None,
+                                                Some(source_snapshot.clone()),
+                                            );
                                             handled = true;
                                         }
                                     }
@@ -515,7 +610,18 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
 }
 
 pub use pipeline::{ClipboardData, ClipboardPipeline, PipelineContext};
-pub use utils::{build_entry_preview, derive_rich_text_content, repair_html_fragment, truncate_html_for_preview, build_image_thumbnail_data_url, build_image_preview_data_url};
+pub use utils::{
+    build_entry_preview,
+    build_image_preview_data_url,
+    build_image_preview_from_dynamic,
+    build_image_thumbnail_data_url,
+    build_image_thumbnail_from_bytes,
+    build_image_thumbnail_from_dynamic,
+    decode_data_url_bytes,
+    derive_rich_text_content,
+    repair_html_fragment,
+    truncate_html_for_preview,
+};
 
 pub fn process_new_entry(
     app_handle: &AppHandle,

@@ -17,3 +17,11 @@ export const storeRecentThumb = (id: number, preview: string): void => {
   if (recentThumbs.size > 512) recentThumbs.clear();
   recentThumbs.set(id, preview);
 };
+
+export const deleteRecentThumb = (id: number): void => {
+  recentThumbs.delete(id);
+};
+
+export const clearRecentThumbs = (): void => {
+  recentThumbs.clear();
+};

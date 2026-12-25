@@ -65,7 +65,7 @@ impl ClipboardEntry {
         // silently drop an entry the query legitimately returned.
         const MAX_SEARCHABLE_BYTES: usize = 400_000;
 
-        if starts_with_ci(&self.content, "data:") {
+        if starts_with_ci(&self.content, "data:") || starts_with_ci(&self.content, "attachment://") {
             return self.source_file_path.clone().unwrap_or_default();
         }
         if self.content.len() > MAX_SEARCHABLE_BYTES {

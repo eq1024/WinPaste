@@ -238,11 +238,18 @@ pub async fn copy_to_clipboard(
     }
 
     // 2. Copy to system clipboard
+    let data_dir = app_handle
+        .state::<crate::app_state::AppDataDir>()
+        .0
+        .lock()
+        .unwrap()
+        .clone();
     prepare_clipboard_payload(
         &content,
         &content_type,
         html_content.as_deref(),
         paste_with_format.unwrap_or(content_type == "rich_text" && html_content.as_deref().is_some()),
+        Some(&data_dir),
     )
     .await?;
 
@@ -481,6 +488,7 @@ pub async fn prepare_clipboard_payload(
     content_type: &str,
     html_content: Option<&str>,
     paste_with_format: bool,
+    data_dir: Option<&std::path::Path>,
 ) -> AppResult<()> {
     let (content_hash, current_time) = calculate_content_hash(content);
     crate::LAST_APP_SET_HASH.store(content_hash, Ordering::SeqCst);
@@ -494,6 +502,7 @@ pub async fn prepare_clipboard_payload(
         paste_with_format,
         content_hash,
         current_time,
+        data_dir,
     )
     .await
 }
@@ -505,11 +514,26 @@ async fn copy_content_to_system_clipboard(
     paste_with_format: bool,
     content_hash: u64,
     current_time: u64,
+    data_dir: Option<&std::path::Path>,
 ) -> AppResult<()> {
     match content_type {
         "image" | "video" | "file" => {
             if content_hash == 0 {
                 crate::LAST_APP_SET_HASH.store(1, Ordering::SeqCst);
+            }
+
+            if content_type == "image" && crate::database::is_attachment_uri(content) {
+                let dir = data_dir
+                    .ok_or_else(|| AppError::Internal("App data directory unavailable".to_string()))?;
+                let path = crate::database::resolve_attachment_path(content, dir)
+                    .ok_or_else(|| AppError::IO("Invalid attachment path".to_string()))?;
+                if !path.exists() {
+                    return Err(AppError::IO("File not found".to_string()));
+                }
+                let bytes = std::fs::read(&path).map_err(AppError::from)?;
+                let (primary_hash, _secondary_hash) = copy_image_bytes_to_clipboard(bytes, current_time)?;
+                crate::LAST_APP_SET_HASH_ALT.store(primary_hash, Ordering::SeqCst);
+                return Ok(());
             }
 
             if !content.starts_with("data:") && (content.starts_with('/') || content.contains(":\\"))
@@ -775,6 +799,13 @@ fn copy_image_bytes_to_clipboard(
         let byte_hash = hasher.finish();
         (byte_hash, 0)
     };
+
+    // 同步记录 PNG 字节 hash 以配合监听器的 PNG 优先读取回声防护
+    {
+        let mut png_hasher = DefaultHasher::new();
+        png_buf.hash(&mut png_hasher);
+        crate::LAST_APP_SET_HASH.store(png_hasher.finish(), Ordering::SeqCst);
+    }
 
     let gif_temp_path = unsafe {
         crate::infrastructure::windows_api::win_clipboard::set_clipboard_image_with_formats(

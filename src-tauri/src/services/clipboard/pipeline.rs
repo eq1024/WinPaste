@@ -15,7 +15,12 @@ use base64::Engine;
 pub enum ClipboardData {
     Text(String),
     RichText { text: String, html: String },
-    Image { data_url: String },
+    Image {
+        data_url: String,
+        raw_bytes: Option<(Vec<u8>, String)>,
+        precomputed_hash: Option<i64>,
+        precomputed_preview: Option<String>,
+    },
     Files(Vec<String>),
 }
 
@@ -29,6 +34,8 @@ pub struct PipelineContext {
     pub should_stop: bool,
     pub pending_removals: Vec<i64>,
     pub reuse_session_id: Option<i64>,
+    pub precomputed_hash: Option<i64>,
+    pub raw_image_bytes: Option<(Vec<u8>, String)>,
 }
 
 impl PipelineContext {
@@ -49,6 +56,8 @@ impl PipelineContext {
             should_stop: false,
             pending_removals: Vec::new(),
             reuse_session_id: None,
+            precomputed_hash: None,
+            raw_image_bytes: None,
         }
     }
 }
@@ -86,6 +95,7 @@ impl ClipboardPipeline {
 pub struct DiscoveryStage;
 impl PipelineStage for DiscoveryStage {
     fn process(&self, ctx: &mut PipelineContext) {
+        let mut precomputed_preview: Option<String> = None;
         let (content_type, content, html_content, source_file_path) = match &ctx.data {
             ClipboardData::Text(t) => (detect_content_type(t), t.clone(), None, None),
             ClipboardData::RichText { text, html } => (
@@ -94,7 +104,17 @@ impl PipelineStage for DiscoveryStage {
                 Some(html.clone()),
                 None,
             ),
-            ClipboardData::Image { data_url } => ("image".to_string(), data_url.clone(), None, None),
+            ClipboardData::Image {
+                data_url,
+                raw_bytes,
+                precomputed_hash,
+                precomputed_preview: preview_opt,
+            } => {
+                ctx.precomputed_hash = *precomputed_hash;
+                ctx.raw_image_bytes = raw_bytes.clone();
+                precomputed_preview = preview_opt.clone();
+                ("image".to_string(), data_url.clone(), None, None)
+            }
             ClipboardData::Files(f) => {
                 let content = f.join("\n");
                 if f.len() == 1 {
@@ -111,34 +131,24 @@ impl PipelineStage for DiscoveryStage {
                             if metadata.len() > 1024 * 1024 {
                                 ("image".to_string(), path.clone(), None, Some(path.clone()))
                             } else if let Ok(img_data) = std::fs::read(path) {
-                                // Embed the original bytes directly — no decode /
-                                // re-encode needed. <img> renders any image MIME
-                                // and pasting converts to PNG at paste time. This
-                                // is near-instant; the old decode+re-encode took
-                                // seconds for ~1MB images and, combined with the
-                                // synchronous listener, dropped rapid successive
-                                // copies.
-                                //
-                                // Sanity-check the bytes by magic number first: a
-                                // renamed/corrupted file must not be embedded as
-                                // garbage (the history would show a broken image
-                                // and pasting it would error out). SVG is text and
-                                // intentionally bypassed — the image crate cannot
-                                // decode it, yet <img> renders it fine.
-                                let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".jfif") {
-                                    "image/jpeg"
-                                } else if lower.ends_with(".bmp") {
-                                    "image/bmp"
-                                } else if lower.ends_with(".webp") {
-                                    "image/webp"
-                                } else if lower.ends_with(".svg") {
-                                    "image/svg+xml"
-                                } else {
-                                    "image/png"
-                                };
-                                if lower.ends_with(".svg") || image::guess_format(&img_data).is_ok() {
+                                // SVG 为矢量文本，直接内嵌 data URL 保留渲染与粘贴能力
+                                if lower.ends_with(".svg") {
                                     let b64 = base64::engine::general_purpose::STANDARD.encode(img_data);
-                                    ("image".to_string(), format!("data:{};base64,{}", mime, b64), None, Some(path.clone()))
+                                    ("image".to_string(), format!("data:image/svg+xml;base64,{}", b64), None, Some(path.clone()))
+                                } else if let Ok(fmt) = image::guess_format(&img_data) {
+                                    let ext = match fmt {
+                                        image::ImageFormat::Jpeg => "jpg",
+                                        image::ImageFormat::Bmp => "bmp",
+                                        image::ImageFormat::WebP => "webp",
+                                        image::ImageFormat::Gif => "gif",
+                                        _ => "png",
+                                    };
+                                    if let Ok(dyn_img) = image::load_from_memory(&img_data) {
+                                        ctx.precomputed_hash = Some(crate::database::calc_image_hash_from_dynamic(&dyn_img));
+                                        precomputed_preview = build_image_thumbnail_from_dynamic(&dyn_img, 160);
+                                    }
+                                    ctx.raw_image_bytes = Some((img_data, ext.to_string()));
+                                    ("image".to_string(), String::new(), None, Some(path.clone()))
                                 } else {
                                     // Not a real image (renamed/corrupted file) —
                                     // keep the path so pasting still works via
@@ -156,10 +166,13 @@ impl PipelineStage for DiscoveryStage {
             }
         };
 
-        let preview = build_entry_preview(&content_type, &content, html_content.as_deref());
+        let preview = precomputed_preview
+            .unwrap_or_else(|| build_entry_preview(&content_type, &content, html_content.as_deref()));
 
         let is_external = (content_type == "file" || content_type == "video" || content_type == "image")
-            && !content.starts_with("data:");
+            && !content.is_empty()
+            && !content.starts_with("data:")
+            && !crate::database::is_attachment_uri(&content);
 
         let file_preview_exists = if is_external {
             let first_file = content.lines().next().unwrap_or(&content);
@@ -200,8 +213,87 @@ impl PipelineStage for TransformationStage {
         let entry = ctx.entry.as_mut().unwrap();
         let settings = ctx.app_handle.state::<SettingsState>();
 
-        // Normalization (already partially done but let's be thorough)
-        entry.content = entry.content.trim().replace("\r\n", "\n");
+        // 仅对文本类或非托管/非 data URL 内容做换行归一化以避免无谓拷贝大图串
+        if is_text_type(&entry.content_type)
+            || (!entry.content.starts_with("data:") && !crate::database::is_attachment_uri(&entry.content))
+        {
+            entry.content = entry.content.trim().replace("\r\n", "\n");
+        }
+
+        // 在拿 DB 锁之前完成图片落盘、哈希预计算与缩略图生成
+        if entry.content_type == "image" {
+            let persistent = settings.persistent.load(Ordering::Relaxed);
+            let is_svg = entry.content.starts_with("data:image/svg");
+            if persistent && !is_svg {
+                let data_dir = ctx.app_handle.state::<AppDataDir>().0.lock().unwrap().clone();
+                if let Some((bytes, ext)) = ctx.raw_image_bytes.take() {
+                    if ctx.precomputed_hash.is_none() || !entry.preview.starts_with("data:") {
+                        if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                            if ctx.precomputed_hash.is_none() {
+                                ctx.precomputed_hash = Some(crate::database::calc_image_hash_from_dynamic(&dyn_img));
+                            }
+                            if !entry.preview.starts_with("data:") {
+                                if let Some(thumb) = build_image_thumbnail_from_dynamic(&dyn_img, 160) {
+                                    entry.preview = thumb;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(uri) = crate::database::save_image_bytes_to_attachment(&bytes, &ext, &data_dir) {
+                        entry.content = uri;
+                        entry.is_external = false;
+                        entry.file_preview_exists = true;
+                    } else {
+                        let mime = match ext.as_str() {
+                            "jpg" | "jpeg" => "image/jpeg",
+                            "gif" => "image/gif",
+                            "webp" => "image/webp",
+                            "bmp" => "image/bmp",
+                            _ => "image/png",
+                        };
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        entry.content = format!("data:{};base64,{}", mime, b64);
+                    }
+                } else if entry.content.starts_with("data:image/") {
+                    if ctx.precomputed_hash.is_none() || !entry.preview.starts_with("data:") {
+                        if let Some((bytes, _)) = decode_data_url_bytes(&entry.content) {
+                            if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                                if ctx.precomputed_hash.is_none() {
+                                    ctx.precomputed_hash = Some(crate::database::calc_image_hash_from_dynamic(&dyn_img));
+                                }
+                                if !entry.preview.starts_with("data:") {
+                                    if let Some(thumb) = build_image_thumbnail_from_dynamic(&dyn_img, 160) {
+                                        entry.preview = thumb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(uri) = crate::database::save_data_url_to_attachment(&entry.content, &data_dir) {
+                        entry.content = uri;
+                        entry.is_external = false;
+                        entry.file_preview_exists = true;
+                    }
+                }
+            } else if !persistent && !is_svg && entry.content.is_empty() {
+                if let Some((bytes, ext)) = ctx.raw_image_bytes.take() {
+                    if !entry.preview.starts_with("data:") {
+                        if let Some(thumb) = build_image_thumbnail_from_bytes(&bytes, 160) {
+                            entry.preview = thumb;
+                        }
+                    }
+                    let mime = match ext.as_str() {
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "gif" => "image/gif",
+                        "webp" => "image/webp",
+                        "bmp" => "image/bmp",
+                        _ => "image/png",
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    entry.content = format!("data:{};base64,{}", mime, b64);
+                }
+            }
+        }
 
         // Sensitive Info Detection: mark entry as sensitive if it matches privacy rules
         let protect_kinds = settings.privacy_protection_kinds.lock().unwrap().clone();
@@ -287,19 +379,21 @@ impl PipelineStage for ValidationStage {
             };
 
             for t in types_to_check {
-                if let Ok(Some(id)) = db_state.repo.find_by_content_with_conn(&conn, &content, Some(t)) {
+                if let Ok(Some(id)) = db_state.repo.find_by_content_with_hash_with_conn(&conn, &content, Some(t), ctx.precomputed_hash) {
                     if content_type == "rich_text" && t == "rich_text" && !rich_text_html_matches(id) {
                         continue;
                     }
                     existing_id = Some(id);
                     break;
                 }
-                if let Ok(Some(id)) = db_state.repo.find_by_content_with_conn(&conn, &normalized_content, Some(t)) {
-                    if content_type == "rich_text" && t == "rich_text" && !rich_text_html_matches(id) {
-                        continue;
+                if is_text_type(&content_type) && normalized_content != content {
+                    if let Ok(Some(id)) = db_state.repo.find_by_content_with_hash_with_conn(&conn, &normalized_content, Some(t), None) {
+                        if content_type == "rich_text" && t == "rich_text" && !rich_text_html_matches(id) {
+                            continue;
+                        }
+                        existing_id = Some(id);
+                        break;
                     }
-                    existing_id = Some(id);
-                    break;
                 }
             }
 
@@ -361,13 +455,29 @@ impl PipelineStage for PersistenceStage {
         if settings.persistent.load(Ordering::Relaxed) {
             let app_data_dir = ctx.app_handle.state::<AppDataDir>();
             let data_dir = app_data_dir.0.lock().unwrap().clone();
-            let conn = db_state.conn.lock().unwrap();
-            
-            if let Ok(id) = db_state.repo.save_with_conn(&conn, entry, Some(&data_dir)) {
-                entry.id = id;
-                if let Ok(deleted_ids) = db_state.repo.enforce_limit_with_conn(&conn, Some(&data_dir)) {
-                    for rid in deleted_ids { let _ = ctx.app_handle.emit("clipboard-removed", rid); }
+            let (deleted_ids, orphan_paths) = {
+                let conn = db_state.conn.lock().unwrap();
+                match db_state.repo.save_with_conn_and_hash(&conn, entry, Some(&data_dir), ctx.precomputed_hash) {
+                    Ok(id) => {
+                        entry.id = id;
+                        db_state
+                            .repo
+                            .enforce_limit_collect_orphans_with_conn(&conn, Some(&data_dir))
+                            .unwrap_or_default()
+                    }
+                    Err(_) => (Vec::new(), Vec::new()),
                 }
+            };
+            if !orphan_paths.is_empty() {
+                std::thread::spawn(move || {
+                    for path in orphan_paths {
+                        let _ = std::fs::remove_file(path);
+                    }
+                });
+            }
+            for rid in deleted_ids {
+                crate::app::commands::history_cmd::invalidate_image_caches(rid);
+                let _ = ctx.app_handle.emit("clipboard-removed", rid);
             }
         } else {
             // Session-only items
@@ -466,7 +576,8 @@ impl PipelineStage for DistributionStage {
             let _ = ctx.app_handle.emit("play-sound", "copy");
         }
 
-        // Notify
-        let _ = ctx.app_handle.emit("clipboard-updated", truncate_entry_for_ui(entry.clone()));
+        // 实时事件同样经过 UI 瘦身以避免把多 MB 图片原图推给前端列表
+        let ui_entry = crate::app::commands::history_cmd::prepare_entry_for_ui(entry.clone());
+        let _ = ctx.app_handle.emit("clipboard-updated", ui_entry);
     }
 }

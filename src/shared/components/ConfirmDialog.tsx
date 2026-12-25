@@ -10,7 +10,7 @@ interface ConfirmDialogProps {
   options?: ConfirmOption[];
   confirmLabel: string;
   cancelLabel: string;
-  onConfirm: (selectedId?: string) => void;
+  onConfirm: (selectedId?: string) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -25,13 +25,25 @@ const ConfirmDialog = ({
   onClose
 }: ConfirmDialogProps) => {
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
+  const [submitting, setSubmitting] = useState(false);
 
-  // 打开时重置选中项：默认选中第一项
+  // 打开时重置选中项与提交状态
   useEffect(() => {
     if (open) {
       setSelectedId(options && options.length > 0 ? options[0].id : undefined);
+      setSubmitting(false);
     }
   }, [open, options]);
+
+  const handleConfirm = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      await onConfirm(selectedId);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <AnimatePresence>
@@ -76,11 +88,15 @@ const ConfirmDialog = ({
               </div>
             )}
             <div className="confirm-dialog-buttons">
-              <button className="confirm-dialog-button" onClick={onClose}>
+              <button className="confirm-dialog-button" onClick={onClose} disabled={submitting}>
                 {cancelLabel}
               </button>
-              <button className="confirm-dialog-button primary" onClick={() => onConfirm(selectedId)}>
-                {confirmLabel}
+              <button
+                className="confirm-dialog-button primary"
+                onClick={handleConfirm}
+                disabled={submitting}
+              >
+                {submitting ? '...' : confirmLabel}
               </button>
             </div>
           </motion.div>

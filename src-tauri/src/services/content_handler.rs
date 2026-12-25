@@ -38,7 +38,27 @@ pub async fn open_content(
         }
     }
 
-    if (content_type == "image" || content_type == "file" || content_type == "video") && !content.starts_with("data:image") {
+    // 托管附件先复制为临时文件供外部编辑监控，避免破坏同哈希共享原件
+    let mut resolved_attachment_path: Option<std::path::PathBuf> = None;
+    if content_type == "image" && crate::database::is_attachment_uri(&content) {
+        let data_dir = app_handle
+            .state::<crate::app_state::AppDataDir>()
+            .0
+            .lock()
+            .unwrap()
+            .clone();
+        let src_path = crate::database::resolve_attachment_path(&content, &data_dir)
+            .ok_or_else(|| AppError::IO("Invalid attachment path".to_string()))?;
+        if !src_path.exists() {
+            return Err(AppError::IO("File not found".to_string()));
+        }
+        resolved_attachment_path = Some(src_path);
+    }
+
+    if resolved_attachment_path.is_none()
+        && (content_type == "image" || content_type == "file" || content_type == "video")
+        && !content.starts_with("data:image")
+    {
         let first_file = content.lines().next().unwrap_or(&content);
         let clean_path = if first_file.starts_with("file://") {
             first_file.strip_prefix("file://").unwrap_or(first_file)
@@ -66,7 +86,7 @@ pub async fn open_content(
     }
 
     // Check if content points to existing file(s)
-    if is_file_type(&content_type) && !content.starts_with("data:image") {
+    if resolved_attachment_path.is_none() && is_file_type(&content_type) && !content.starts_with("data:image") {
         if let Some(path) = get_existing_file_path(&content) {
             temp_path = path;
             use_direct_path = true;
@@ -75,7 +95,16 @@ pub async fn open_content(
 
     // Create temp file if needed
     if !use_direct_path {
-        temp_path = create_temp_file(&content, &content_type, &filename, temp_path)?;
+        if let Some(src_path) = resolved_attachment_path {
+            let ext = src_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("png");
+            temp_path.push(format!("{}.{}", filename, ext));
+            std::fs::copy(&src_path, &temp_path).map_err(AppError::from)?;
+        } else {
+            temp_path = create_temp_file(&content, &content_type, &filename, temp_path)?;
+        }
     }
 
     let path_str = temp_path.to_str().unwrap().to_string();
@@ -460,10 +489,9 @@ fn update_database_with_changes(
     new_content: &str,
     preview: &str,
 ) {
-    use crate::app_state::SessionHistory;
+    use crate::app_state::{AppDataDir, SessionHistory};
 
-    // The watched file changed: any cached hover preview is now stale.
-    crate::app::commands::history_cmd::invalidate_hover_preview(id);
+    crate::app::commands::history_cmd::invalidate_image_caches(id);
 
     if id < 0 {
         if let Some(session) = app_handle.try_state::<SessionHistory>() {
@@ -475,7 +503,8 @@ fn update_database_with_changes(
                 if item.content_type == "rich_text" {
                     item.content_type = "text".to_string();
                 }
-                let _ = app_handle.emit("clipboard-updated", item.clone());
+                let ui_item = crate::app::commands::history_cmd::prepare_entry_for_ui(item.clone());
+                let _ = app_handle.emit("clipboard-updated", ui_item);
                 crate::info!("Session item updated and clipboard-updated event emitted for id: {}", id);
                 return;
             }
@@ -485,13 +514,30 @@ fn update_database_with_changes(
     }
 
     let state = app_handle.state::<DbState>();
+    let mut final_content = new_content.to_string();
+    let mut final_preview = preview.to_string();
 
-    if state.repo.update_entry_content(id, new_content, preview).is_ok() {
+    // 图片编辑回写优先落盘为托管附件并生成新缩略图，避免再次写入大 Base64
+    if new_content.starts_with("data:image/") && !new_content.starts_with("data:image/svg") {
+        if let Some(app_data) = app_handle.try_state::<AppDataDir>() {
+            let data_dir = app_data.0.lock().unwrap().clone();
+            if let Some((bytes, ext)) = crate::services::clipboard::decode_data_url_bytes(new_content) {
+                if let Some(thumb) = crate::services::clipboard::build_image_thumbnail_from_bytes(&bytes, 160) {
+                    final_preview = thumb;
+                }
+                if let Some(uri) = crate::database::save_image_bytes_to_attachment(&bytes, &ext, &data_dir) {
+                    final_content = uri;
+                }
+            }
+        }
+    }
+
+    if state.repo.update_entry_content(id, &final_content, &final_preview).is_ok() {
         if let Some(session) = app_handle.try_state::<SessionHistory>() {
             let mut history = session.0.lock().unwrap();
             if let Some(item) = history.iter_mut().find(|i| i.id == id) {
-                item.content = new_content.to_string();
-                item.preview = preview.to_string();
+                item.content = final_content.clone();
+                item.preview = final_preview.clone();
                 item.html_content = None;
                 if item.content_type == "rich_text" {
                     item.content_type = "text".to_string();
@@ -500,7 +546,8 @@ fn update_database_with_changes(
         }
 
         if let Ok(Some(updated_entry)) = state.repo.get_entry_by_id(id) {
-            let _ = app_handle.emit("clipboard-updated", updated_entry);
+            let ui_entry = crate::app::commands::history_cmd::prepare_entry_for_ui(updated_entry);
+            let _ = app_handle.emit("clipboard-updated", ui_entry);
             crate::info!("Database updated and clipboard-updated event emitted for id: {}", id);
         } else {
             let _ = app_handle.emit("clipboard-changed", id);

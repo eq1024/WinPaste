@@ -5,6 +5,7 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import type { ClipboardEntry } from "../types";
 import type { VirtualClipboardListHandle } from "../../features/clipboard/types";
 import { StickyManager } from "../../features/sticky/StickyManager";
+import { deleteRecentThumb } from "../lib/thumbnailCache";
 
 interface UseClipboardActionsOptions {
   t: (key: string) => string;
@@ -152,6 +153,7 @@ export const useClipboardActions = ({
       e.stopPropagation();
       try {
         await invoke("delete_clipboard_entry", { id });
+        deleteRecentThumb(id);
         setHistory((prev) => prev.filter((item) => item.id !== id));
       } catch (err) {
         const errorMsg = "删除失败: " + (err?.toString() || "");
